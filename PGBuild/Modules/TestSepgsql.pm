@@ -17,9 +17,11 @@ use PGBuild::Options;
 use PGBuild::SCM;
 use PGBuild::Utils qw(:DEFAULT $steps_completed $tmpdir);
 
+use File::Copy;
 use File::Find;
+use File::Temp qw(tempdir);
 
-use Cwd;
+use Cwd qw(cwd abs_path);
 
 use strict;
 use warnings;
@@ -42,12 +44,6 @@ sub setup
 	my $conf = shift;         # ref to the whole config object
 	my $pgsql = shift;        # postgres build dir
 
-	# test is obsoleted by TAP test.
-	return if -d "$buildroot/$branch/pgsql/contrib/sepgsql/t";
-
-	die "vpath testing not supported for SELinux tests"
-	  if $conf->{use_vpath};
-
 	my $enforcing = `getenforce 2>&1`;
 	chomp $enforcing;
 	die "SELinux is not enforcing"
@@ -57,7 +53,13 @@ sub setup
 		buildroot => $buildroot,
 		pgbranch => $branch,
 		bfconf => $conf,
-		pgsql => $pgsql
+		pgsql => $pgsql,
+		srcdir => $from_source || "$buildroot/$branch/pgsql",
+
+		# If the policy module is already loaded (e.g. installed permanently)
+		# we use it as is, and neither install nor remove it.
+		preinstalled =>
+		  -e "/sys/fs/selinux/booleans/sepgsql_regression_test_mode",
 	};
 	bless($self, $class);
 
@@ -73,23 +75,34 @@ sub setup
 sub build
 {
 	my $self = shift;
-	my $pgsql = $self->{pgsql};
+	my $srcdir = $self->{srcdir};
+
+	# From release 18 on, sepgsql is tested by a TAP test, run along with
+	# the other contrib TAP tests when PG_TEST_EXTRA includes sepgsql. That
+	# test still needs the policy module, which we build and install here
+	# unless it's already loaded.
+	# For earlier releases we run the regression tests ourselves at locale-end.
+	# We can only tell which case applies once the source is checked out.
+	$self->{tap} = -d "$srcdir/contrib/sepgsql/t";
+	$self->add_test_extra() if $self->{tap};
+
+	return if $self->{preinstalled};
 
 	print time_str(), "building sepgsql policy module\n" if $verbose;
 
 	# the main build will set up sepgsql, what we need to do here is build
-	# the policy module
+	# the policy module. Do it in a scratch directory so we don't pollute
+	# the source tree, and so it works for vpath and meson builds.
 
-	my $dir = cwd();
-
-	chdir "$pgsql/contrib/sepgsql";
+	my $policydir = tempdir("sepgsql-policy.XXXXXX", TMPDIR => 1, CLEANUP => 1);
+	$self->{policydir} = $policydir;
+	copy("$srcdir/contrib/sepgsql/sepgsql-regtest.te", $policydir)
+	  || die "copying sepgsql-regtest.te: $!";
 
 	my $make = $self->{bfconf}->{make};
-	my @log = run_log("$make -f /usr/share/selinux/devel/Makefile");
-	;    #  && sudo semodule -u sepgsql-regtest.pp 2>&1`;
+	my @log =
+	  run_log("cd $policydir && $make -f /usr/share/selinux/devel/Makefile");
 	my $status = $? >> 8;
-
-	chdir $dir;
 
 	writelog("sepgsql-policy-build", \@log);
 	print "======== build sepgsql policy log ========\n", @log
@@ -101,28 +114,68 @@ sub build
 	return;
 }
 
+# make sure PG_TEST_EXTRA includes sepgsql so the TAP test runs
+sub add_test_extra
+{
+	my $self = shift;
+	my $extra = $ENV{PG_TEST_EXTRA};
+
+	# For both meson and configure, a PG_TEST_EXTRA in the environment
+	# overrides the value given at setup time, so if there's nothing in the
+	# environment, start with the setup time value. By now the main script
+	# has removed whichever of meson_opts/config_opts isn't being used.
+	if (!defined $extra)
+	{
+		my $bfconf = $self->{bfconf};
+		my @opts;
+		push @opts,
+		  map { /^-DPG_TEST_EXTRA=(.*)/ ? $1 : () } @{ $bfconf->{meson_opts} }
+		  if ref $bfconf->{meson_opts} eq 'ARRAY';
+		push @opts,
+		  map { /^PG_TEST_EXTRA=(.*)/ ? $1 : () } @{ $bfconf->{config_opts} }
+		  if ref $bfconf->{config_opts} eq 'ARRAY';
+
+		# as with meson and configure, the last setting wins
+		($extra = $opts[-1]) =~ s/^(["'])(.*)\1$/$2/ if @opts;
+	}
+	$extra //= "";
+	return if $extra =~ /\bsepgsql\b/;
+	$extra = $extra ? "$extra sepgsql" : "sepgsql";
+	$ENV{PG_TEST_EXTRA} = $extra;
+
+	# Record the setting in build_env too. The reported config is a dump of
+	# the config hash, so otherwise it would show only the owner's setting
+	# (if any), and not the value the tests actually ran with.
+	$self->{bfconf}->{build_env}->{PG_TEST_EXTRA} = $extra;
+	return;
+}
+
 sub install
 {
 	my $self = shift;
-	my $pgsql = $self->{pgsql};
+	my $policydir = $self->{policydir};
+	my @log;
+	my $status = 0;
 
-	print time_str(), "installing sepgsql policy module\n"
-	  if $verbose;
+	unless ($self->{preinstalled})
+	{
+		print time_str(), "installing sepgsql policy module\n"
+		  if $verbose;
 
-	# the main build will set up sepgsql, what we need to do here is install
-	# the policy module
+		@log = run_log("cd $policydir && sudo semodule -u sepgsql-regtest.pp");
+		$status = $? >> 8;
 
-	my $dir = cwd();
+		$self->{module_installed} = $status == 0;
+	}
 
-	chdir "$pgsql/contrib/sepgsql";
+	if ($status == 0
+		&& `getsebool sepgsql_regression_test_mode 2>&1` !~ /-->\s*on/)
+	{
+		push(@log, run_log("sudo setsebool sepgsql_regression_test_mode on"));
+		$status = $? >> 8;
+	}
 
-	my $make = $self->{bfconf}->{make};
-	my @log = run_log("sudo semodule -u sepgsql-regtest.pp");
-	my $status = $? >> 8;
-
-	$self->{module_installed} = $status == 0;
-
-	chdir $dir;
+	return unless @log;
 
 	writelog("sepgsql-policy-install", \@log);
 	print "======== install sepgsql policy log ========\n", @log
@@ -139,6 +192,10 @@ sub locale_end
 	my $self = shift;
 	my $locale = shift;
 	my $pgsql = $self->{pgsql};
+	my $srcdir = abs_path("$self->{srcdir}/contrib/sepgsql");
+
+	# the TAP test does the work for newer branches
+	return if $self->{tap};
 
 	return unless $locale eq 'C';
 
@@ -207,9 +264,17 @@ sub locale_end
 		send_result("test-sepgsql", $status, \@log);
 	}
 
-	system("sudo setsebool sepgsql_regression_test_mode on");
-
-	my @testlog = run_log("cd $pgsql/contrib/sepgsql && ./test_sepgsql");
+	# Run pg_regress directly, rather than using the test_sepgsql script,
+	# which relies on "make installcheck" and so doesn't work for meson or
+	# vpath builds.
+	my @tests = qw(label dml ddl alter misc);
+	push @tests, 'truncate'
+	  if -f '/sys/fs/selinux/class/db_table/perms/truncate';
+	my $inst = abs_path("inst");
+	my @testlog =
+	  run_log("$pgsql/src/test/regress/pg_regress --inputdir=$srcdir "
+		  . "--outputdir=$pgsql/contrib/sepgsql --bindir=$inst/bin "
+		  . "--launcher=$srcdir/launcher --dbname=contrib_regression @tests");
 	push(@log, "============= sepgsql tests ============\n", @testlog);
 	$status = $? >> 8;
 
