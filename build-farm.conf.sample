@@ -391,6 +391,10 @@ my $confdir = File::Spec->rel2abs(File::Basename::dirname(__FILE__));
 
 	modules => [qw(TestUpgrade)],
 
+	# TestReplayXversion defaults to the .0 release of each stable branch.
+	# Optionally select a different release of the same major version:
+	# replay_xversion => { tag_for_branch => { REL_17_STABLE => 'REL_17_1' } },
+
 	# settings used by run_branches.pl
 	global => {
 		branches_to_build => 'ALL',
