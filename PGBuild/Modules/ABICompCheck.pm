@@ -198,7 +198,7 @@ use Cwd qw(abs_path getcwd);
 # strip required namespace from package name
 (my $MODULE = __PACKAGE__) =~ s/PGBuild::Modules:://;
 
-our ($VERSION); $VERSION = 'REL_19_1';
+our ($VERSION); $VERSION = 'REL_22';
 
 # Helper function to emit timestamped debug messages
 sub emit
@@ -475,10 +475,18 @@ sub installcheck
 
 		# Generate ABI XML files for the baseline build
 		my $installdir = "$abi_compare_loc/$comparison_ref/inst";
-		$self->_generate_abidw_xml(
+		my $abidw_failures = $self->_generate_abidw_xml(
 			$installdir, $abi_compare_loc,
 			$comparison_ref, \%binaries_rel_path
 		);
+		if ($abidw_failures)
+		{
+			# Don't record the baseline as built, so the next run retries
+			# it rather than silently skipping the binaries that failed.
+			unlink $baseline_file;
+			rmtree("$abi_compare_loc/$comparison_ref");
+			_report_abidw_failure(\@saveout, $abidw_failures);
+		}
 
 		# Store baseline to file for future runs
 		open my $baseline_fh, '>', $baseline_file
@@ -493,8 +501,11 @@ sub installcheck
 	# Generate ABI XML files for the current build or the most recent commit
 	if (-d "./inst")
 	{
-		$self->_generate_abidw_xml("./inst", $abi_compare_loc, $pgbranch,
+		my $abidw_failures =
+		  $self->_generate_abidw_xml("./inst", $abi_compare_loc, $pgbranch,
 			\%binaries_rel_path);
+		_report_abidw_failure(\@saveout, $abidw_failures)
+		  if $abidw_failures;
 	}
 
 	# Compare ABI between current branch and comparison reference (baseline)
@@ -791,7 +802,25 @@ sub make_install
 	return;
 }
 
-# Generate ABI XML files using abidw tool for specified binaries
+# Report abidw failures as a failure of the abi-compliance-check step.
+# Does not return.
+sub _report_abidw_failure
+{
+	my ($saveout, $failures) = @_;
+	my @out = (
+		@$saveout,
+		"abidw failed generating ABI XML:\n",
+		map { "$_\n" } @{ $failures->{messages} }
+	);
+	push(@out, "\n", $failures->{log}->log_string);
+	writelog("abi-compliance-check", \@out);
+	send_result('abi-compliance-check', 1, \@out);
+	return;
+}
+
+# Generate ABI XML files using abidw tool for specified binaries.
+# Returns undef on success, or a hashref of failure messages and abidw logs
+# if abidw failed for any binary.
 sub _generate_abidw_xml
 {
 	my $self = shift;
@@ -807,14 +836,18 @@ sub _generate_abidw_xml
 	my $abidw_flags_str;
 	if (my $flags = $self->{bfconf}{abi_comp_check}{abidw_flags_list})
 	{
-		push @{ $flags }, '--drop-private-types'
-			unless grep { $_ eq  '--drop-private-types' } @{ $flags };
-		$abidw_flags_str = join ' ', @{ $flags }, qq{--headers-dir "$install_dir/include"};
-	} else {
-		$abidw_flags_str = '--drop-undefined-syms --no-architecture '
-			. '--no-comp-dir-path --no-elf-needed --no-show-locs '
-			. '--type-id-style hash --drop-private-types '
-			. qq{--headers-dir "$install_dir/include"};
+		push @{$flags}, '--drop-private-types'
+		  unless grep { $_ eq '--drop-private-types' } @{$flags};
+		$abidw_flags_str = join ' ', @{$flags},
+		  qq{--headers-dir "$install_dir/include"};
+	}
+	else
+	{
+		$abidw_flags_str =
+			'--drop-undefined-syms --no-architecture '
+		  . '--no-comp-dir-path --no-elf-needed --no-show-locs '
+		  . '--type-id-style hash --drop-private-types '
+		  . qq{--headers-dir "$install_dir/include"};
 	}
 
 	# Determine if this is for a baseline or current branch
@@ -836,11 +869,17 @@ sub _generate_abidw_xml
 	mkpath($xml_dir) unless -d $xml_dir;
 	mkpath($log_dir) unless -d $log_dir;
 
+	my @failures;
+	my $failure_log = PGBuild::Log->new("abidw");
+
 	# Generate ABI XML for each configured binary
 	while (my ($target_name, $rel_path) = each %{$binaries_rel_path})
 	{
 		my $input_path = "$install_dir/$rel_path";
 		my $output_file = "$xml_dir/$target_name.abi";
+
+		# Make sure a stale file from a previous run can't be compared
+		unlink $output_file;
 
 		if (stat $input_path && -f _)
 		{
@@ -855,17 +894,24 @@ sub _generate_abidw_xml
 
 			if ($exit_status)
 			{
-				emit
+				my $msg =
 				  "FAILURE - $target_name, Exit Status - $exit_status, Input Path - $input_path, Version: $version_identifier";
+				emit $msg;
+				push(@failures, $msg);
+				$failure_log->add_log($log_file);
+				unlink $output_file;
 			}
 		}
 		else
 		{
+			# Not fatal: a library might legitimately not exist in the
+			# baseline. It just won't be compared.
 			emit "FAILURE - $target_name not found at $input_path";
 		}
 	}
 
-	return;
+	return unless @failures;
+	return { messages => \@failures, log => $failure_log };
 }
 
 # Execute a command and log its output to a file

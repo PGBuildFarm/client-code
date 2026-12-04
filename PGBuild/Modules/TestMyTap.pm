@@ -20,7 +20,7 @@ use PGBuild::Utils qw(:DEFAULT $steps_completed);
 use strict;
 use warnings;
 
-our ($VERSION); $VERSION = 'REL_20';
+our ($VERSION); $VERSION = 'REL_22';
 
 my $hooks = {
 	'checkout' => \&checkout,
@@ -160,7 +160,7 @@ sub installcheck
 
 	my @logs = glob("$self->{where}/tmp_check/log/* $self->{where}/log/*");
 	my $log = PGBuild::Log->new("$testset-installcheck");
-	$log->add_log($_) foreach @logs;
+	$log->add_logs($status, @logs);
 	push(@log, $log->log_string);
 	writelog("$testset-install-check", \@log);
 	print "======== testset $testset installcheck log ===========\n", @log

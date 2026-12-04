@@ -33,7 +33,7 @@ use File::Temp qw(tempfile);
 use strict;
 use warnings;
 
-our ($VERSION); $VERSION = 'REL_20';
+our ($VERSION); $VERSION = 'REL_22';
 
 my $hooks = {
 
@@ -97,6 +97,16 @@ sub run_psql    ## no critic (Subroutines::ProhibitManyArgs)
 	my $rd = $append ? '>>' : '>';
 	system(qq{"$psql" -X $flags -f "$filename" $database $rd "$logfile" 2>&1});
 	return;    # callers can check $?
+}
+
+# Stop a server.  Callers can check $?, and since this returns nothing,
+# error paths can stop the server and fail in one go with
+# "return stop_server(...) if $?;".
+sub stop_server
+{
+	my ($pg_ctl, $datadir, $logfile) = @_;
+	system(qq{"$pg_ctl" -D "$datadir" -w stop >> "$logfile" 2>&1});
+	return;
 }
 
 sub dbnames
@@ -185,7 +195,7 @@ sub setinstenv
 
 	# now adjust it to point to new dir
 
-	if ($self->{bfconf}->{using_msvc} || $^O eq 'msys')
+	if ($self->{bfconf}->{using_msvc} || osname() eq 'msys')
 	{
 		my $sep = $self->{bfconf}->{using_msvc} ? ';' : ':';
 		$ENV{PATH} = "$installdir/bin$sep$ENV{PATH}";
@@ -277,7 +287,7 @@ sub save_for_testing
 	{
 		# except on windows :-)
 	}
-	elsif ($^O eq 'msys')
+	elsif (osname() eq 'msys')
 	{
 		copy "$self->{pgsql}/src/test/regress/regress.dll",
 		  "$installdir/lib/postgresql/regress.dll"
@@ -303,6 +313,11 @@ sub save_for_testing
 
 	return if $?;
 
+	# use a different logfile here to get around windows sharing issue
+	my @stop_args = (
+		"$installdir/bin/pg_ctl", "$installdir/data-C", "$upgrade_loc/ctl2.log"
+	);
+
 	# fix the regression database so its functions point to $libdir rather than
 	# the source directory, which won't persist past this build.
 
@@ -325,7 +340,11 @@ sub save_for_testing
 		last if ($self->{bfconf}->{using_msvc});    # windows install adds these
 		my $dest = "$installdir/lib/postgresql/" . basename($lib);
 		copy($lib, $dest);
-		die "cannot find $dest (from $lib)" unless -e $dest;
+		unless (-e $dest)
+		{
+			stop_server(@stop_args);
+			die "cannot find $dest (from $lib)";
+		}
 		chmod 0755, $dest;
 	}
 
@@ -340,7 +359,7 @@ sub save_for_testing
 	run_psql("$installdir/bin/psql", "-A -t -e", $sql, "regression",
 		"$upgrade_loc/fix.log", 1);
 
-	return if $?;
+	return stop_server(@stop_args) if $?;
 
 	my $dblink = (grep { /_dblink$/ } keys %dbnames)[0];
 
@@ -349,12 +368,10 @@ sub save_for_testing
 	{
 		run_psql("$installdir/bin/psql", "-A -t -e", $sql,
 			$dblink, "$upgrade_loc/fix.log", 1);
-		return if $?;
+		return stop_server(@stop_args) if $?;
 	}
 
-	# use a different logfile here to get around windows sharing issue
-	system( qq{"$installdir/bin/pg_ctl" -D "$installdir/data-C" -w stop }
-		  . qq{>> "$upgrade_loc/ctl2.log" 2>&1});
+	stop_server(@stop_args);
 	return if $?;
 
 	my $have_lz4 = system(qq{lz4 --version > $devnull 2>&1}) == 0;
@@ -404,6 +421,17 @@ sub test_upgrade    ## no critic (Subroutines::ProhibitManyArgs)
 	print time_str(), "checking upgrade from $oversion to $this_branch ...\n"
 	  if $verbose;
 
+	# Pin the session time zone for both the origin and the converted dumps.
+	# The old cluster carries the timezone setting written into its
+	# postgresql.conf by initdb on whatever machine created the saved data
+	# directory, while the new cluster is freshly initdb'd on this machine.
+	# If those machines are in different time zones (e.g. when data
+	# directories are imported from elsewhere), timestamptz values render
+	# differently in the two dumps and the comparison spuriously fails. A
+	# fixed PGTZ makes the comparison timezone-independent; libpq applies it
+	# as the session TimeZone regardless of each cluster's configured zone.
+	local $ENV{PGTZ} = 'UTC';
+
 	my $srcdir = $from_source || "$self->{buildroot}/$this_branch/pgsql";
 
 	# load helper module from source tree
@@ -423,7 +451,11 @@ sub test_upgrade    ## no critic (Subroutines::ProhibitManyArgs)
 
 	rmtree "$other_branch/inst/$upgrade_test";
 
-	foreach my $oldfile(glob("$other_branch/*.log $other_branch/*.data $other_branch/inst/dump-*.log"))
+	foreach my $oldfile (
+		glob(
+			"$other_branch/*.log $other_branch/*.data $other_branch/inst/dump-*.log"
+		)
+	  )
 	{
 		lstat($oldfile) && (int(-M _) > 10) && unlink $oldfile;
 	}
@@ -476,6 +508,12 @@ sub test_upgrade    ## no critic (Subroutines::ProhibitManyArgs)
 
 	return if $?;
 
+	my @stop_args = (
+		"$other_branch/inst/bin/pg_ctl",
+		"$other_branch/inst/$upgrade_test",
+		"$upgrade_loc/$oversion-ctl2.log"
+	);
+
 	run_psql("psql", "-A -t", "show port", "postgres",
 		"$upgrade_loc/sport.dat");
 	my $sport = file_contents("$upgrade_loc/sport.dat");
@@ -496,7 +534,7 @@ sub test_upgrade    ## no critic (Subroutines::ProhibitManyArgs)
 
 			run_psql("$other_branch/inst/bin/psql", "-e -v ON_ERROR_STOP=1",
 				$upcmds, $updb, "$upgrade_loc/$oversion-fix.log", 1);
-			return if $?;
+			return stop_server(@stop_args) if $?;
 		}
 	}
 
@@ -519,13 +557,11 @@ sub test_upgrade    ## no critic (Subroutines::ProhibitManyArgs)
 	system( qq{"$installdir/bin/pg_dumpall" $dump_opts -p $sport -f }
 		  . qq{"$upgrade_loc/origin-$oversion.sql" }
 		  . qq{> "$upgrade_loc/$oversion-dump1.log" 2>&1});
-	return if $?;
+	return stop_server(@stop_args) if $?;
 	delete $ENV{PGMAXPROTOCOLVERSION};
 	setinstenv($self, "$other_branch/inst", $save_env);
 
-	system( qq{"$other_branch/inst/bin/pg_ctl" -D }
-		  . qq{"$other_branch/inst/$upgrade_test" -w stop }
-		  . qq{>> "$upgrade_loc/$oversion-ctl2.log" 2>&1});
+	stop_server(@stop_args);
 	return if $?;
 	setinstenv($self, $installdir, $save_env);
 
@@ -548,11 +584,13 @@ sub test_upgrade    ## no critic (Subroutines::ProhibitManyArgs)
 
 	unless ($using_localhost)
 	{
+		my $tdir = $tmpdir;
+		$tdir =~ s!\\!/!g;
 		my $tmp_param = "unix_socket_directories";
 		$tmp_param = "unix_socket_directory"
 		  if $this_branch ne 'HEAD' && $this_branch lt 'REL9_3_STABLE';
 		print $pgconf "listen_addresses = ''\n";
-		print $pgconf "$tmp_param = '$tmpdir'\n";
+		print $pgconf "$tmp_param = '$tdir'\n";
 	}
 
 	print $pgconf "autovacuum = off\n";
@@ -598,19 +636,25 @@ sub test_upgrade    ## no critic (Subroutines::ProhibitManyArgs)
 		  . qq{>> "$upgrade_loc/$oversion-ctl3.log" 2>&1});
 	return if $?;
 
+	@stop_args = (
+		"$installdir/bin/pg_ctl",
+		"$installdir/$oversion-upgrade",
+		"$upgrade_loc/$oversion-ctl4.log"
+	);
+
 	unless ($this_branch ge 'REL_18_STABLE' || $this_branch eq 'HEAD')
 	{
 		if (-e "$installdir/analyze_new_cluster.sh")
 		{
 			system( "cd $installdir && sh ./analyze_new_cluster.sh "
 				  . qq{> "$upgrade_loc/$oversion-analyse.log" 2>&1 });
-			return if $?;
+			return stop_server(@stop_args) if $?;
 		}
 		else
 		{
 			system( qq{"$installdir/bin/vacuumdb" --all --analyze-only }
 				  . qq{> "$upgrade_loc/$oversion-analyse.log" 2>&1 });
-			return if $?;
+			return stop_server(@stop_args) if $?;
 		}
 	}
 
@@ -618,13 +662,13 @@ sub test_upgrade    ## no critic (Subroutines::ProhibitManyArgs)
 	{
 		system( qq{psql -X -e -f "$installdir/reindex_hash.sql" postgres }
 			  . qq{> "$upgrade_loc/$oversion-reindex_hash.log" 2>&1 });
-		return if $?;
+		return stop_server(@stop_args) if $?;
 	}
 
 	system( "pg_dumpall $dump_opts -f "
 		  . qq{"$upgrade_loc/converted-$oversion-to-$this_branch.sql" }
 		  . qq{> "$upgrade_loc/converted-$oversion-$this_branch.log" 2>&1});
-	return if $?;
+	return stop_server(@stop_args) if $?;
 
 	# run amcheck before updating extensions if any
 	if ($this_branch ge 'REL_14_STABLE' || $this_branch eq 'HEAD')
@@ -641,18 +685,18 @@ sub test_upgrade    ## no critic (Subroutines::ProhibitManyArgs)
 				"contrib_regression_amcheck",
 				"$upgrade_loc/amcheck-update.log"
 			);
-			return if $?;
+			return stop_server(@stop_args) if $?;
 		}
 		system( "pg_amcheck --all --install-missing"
 			  . qq{> "$upgrade_loc/$oversion-amcheck-1.log" 2>&1 });
-		return if $?;
+		return stop_server(@stop_args) if $?;
 	}
 
 	if (-e "$installdir/update_extensions.sql")
 	{
 		system( qq(psql -X -e -f "$installdir/update_extensions.sql" postgres)
 			  . qq{> "$upgrade_loc/$oversion-update_extensions.log" 2>&1});
-		return if $?;
+		return stop_server(@stop_args) if $?;
 
 		# rerun amcheck after updating extensions
 		# but only for dbs where we updated the extensions
@@ -677,13 +721,12 @@ sub test_upgrade    ## no critic (Subroutines::ProhibitManyArgs)
 				my $dbstr = join(' ', @updatedbs);
 				system( "pg_amcheck $dbstr --install-missing"
 					  . qq{> "$upgrade_loc/$oversion-amcheck-2.log" 2>&1 });
-				return if $?;
+				return stop_server(@stop_args) if $?;
 			}
 		}
 	}
 
-	system( qq{pg_ctl -D "$installdir/$oversion-upgrade" -w stop }
-		  . qq{>> "$upgrade_loc/$oversion-ctl4.log" 2>&1});
+	stop_server(@stop_args);
 	return if $?;
 
 	if (-e "$installdir/delete_old_cluster.sh")
@@ -693,7 +736,7 @@ sub test_upgrade    ## no critic (Subroutines::ProhibitManyArgs)
 	}
 	elsif (-e "$installdir/delete_old_cluster.bat")
 	{
-		if ($^O eq 'msys')
+		if (osname() eq 'msys')
 		{
 			system(qq{cd "$installdir" && cmd //c 'delete_old_cluster > nul'});
 		}
@@ -763,7 +806,7 @@ sub installcheck
 	{
 		$ENV{PGHOST} = $tdir;
 	}
-	elsif ($self->{bfconf}->{using_msvc} || $^O eq 'msys')
+	elsif ($self->{bfconf}->{using_msvc} || osname() eq 'msys')
 	{
 		$ENV{PGHOST} = 'localhost';
 	}
@@ -856,7 +899,7 @@ sub installcheck
 		# Support for dumping/upgrading from pre-v10 servers is removed in
 		# v20 and later, so skip such combinations.
 		next
-		  if (($this_branch eq 'HEAD' || $this_branch ge 'REL_20_STABLE')
+		  if ( ($this_branch eq 'HEAD' || $this_branch ge 'REL_20_STABLE')
 			&& $oversion ne 'HEAD'
 			&& $oversion lt 'REL_10_STABLE');
 

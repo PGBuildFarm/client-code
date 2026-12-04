@@ -22,7 +22,7 @@ use Fcntl qw(:seek);
 use strict;
 use warnings;
 
-our ($VERSION); $VERSION = 'REL_20';
+our ($VERSION); $VERSION = 'REL_22';
 
 my $hooks = { 'installcheck' => \&installcheck, };
 
@@ -64,15 +64,13 @@ sub installcheck
 	my $self = shift;
 	my $locale = shift;
 
-	return unless $locale =~ /utf8/i;
+	return unless locale_is_utf8($locale);
 
 	my $pgsql = $self->{pgsql};
 	my $branch = $self->{pgbranch};
 	my $buildroot = "$self->{buildroot}/$branch";
 	my $binswitch = 'bindir';
 	my $installdir = "$buildroot/inst";
-
-	return unless $locale =~ /utf8$/i;
 
 	return unless step_wanted("installcheck-icu");
 
@@ -105,7 +103,10 @@ sub installcheck
 
 	my $log = PGBuild::Log->new("install-check-ICU-$locale");
 
-	my @logfiles = ("$pgsql/src/test/regress/regression.diffs", "inst/logfile");
+	my @logfiles = ("$pgsql/src/test/regress/regression.diffs");
+	push(@logfiles, "inst/logfile")
+	  if $status
+	  || PGBuild::Log::has_valgrind_errors("inst/logfile", $logpos);
 	foreach my $logfile (@logfiles)
 	{
 		my $lpos = 0;

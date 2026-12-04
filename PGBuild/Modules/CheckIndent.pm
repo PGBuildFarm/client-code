@@ -22,7 +22,7 @@ use Cwd qw(abs_path getcwd);
 use strict;
 use warnings;
 
-our ($VERSION); $VERSION = 'REL_20';
+our ($VERSION); $VERSION = 'REL_22';
 
 my $hooks = { 'build' => \&build, };
 
@@ -34,8 +34,6 @@ sub setup
 	my $branch = shift;       # The branch of Postgres that's being built.
 	my $conf = shift;         # ref to the whole config object
 	my $pgsql = shift;        # postgres build dir
-
-	return unless $branch eq 'HEAD';
 
 	# could even set up several of these (e.g. for different branches)
 	my $self = {

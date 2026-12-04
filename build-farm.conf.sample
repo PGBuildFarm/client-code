@@ -17,7 +17,7 @@ use warnings FATAL => 'qw';
 
 our (%conf);
 
-# our($VERSION); $VERSION = 'REL_20';
+# our($VERSION); $VERSION = 'REL_22';
 
 my $branch;
 {
@@ -47,9 +47,13 @@ my $confdir = File::Spec->rel2abs(File::Basename::dirname(__FILE__));
 	git_gc_hours => 7 * 24,    # garbage collect once a week, 0/undef to disable
 
 	# use symlinked git repo from non-HEAD branches, like git-new-workdir does
-	# Ony supported on Windows if the user has "Create Symbolic Links"
+	# Only supported on Windows if the user has "Create Symbolic Links"
 	# privilege. See
 	# https://github.com/git-for-windows/git/wiki/Symbolic-Links
+	# Setting this to 0 is recommended for animals using the PatchStack
+	# module. To convert an existing branch, remove its pgsql directory
+	# and let it be cloned again.
+	# Its only virtue is saving disk space, so in case of doubt disable.
 	git_use_workdirs => 1,
 
 	# remove work trees between runs, saves disk space
@@ -371,7 +375,12 @@ my $confdir = File::Spec->rel2abs(File::Basename::dirname(__FILE__));
 	# see doc/src/sgml/Makefile for complete list
 	extra_doc_targets => undef,
 
-	# locales to test
+	# locales to test. An entry is either a locale name, in which case
+	# the encoding is whatever initdb derives from that locale, or a
+	# hashref naming the locale and the encoding explicitly. C is always
+	# tested whether or not it is listed here.
+	#
+	# locales => [ 'C', 'en_US.utf8', { locale => 'C', encoding => 'UTF8' } ],
 
 	locales => [qw( C )],
 
@@ -389,6 +398,9 @@ my $confdir = File::Spec->rel2abs(File::Basename::dirname(__FILE__));
 		# or 'OLD' (very old branches we're still kind of interested in)
 		# or 'HEAD_PLUS_LATEST' or 'HEAD_PLUS_LATEST2'
 		# or 'STABLE' (i.e. live branches other than  HEAD)
+		# or 'UNRELEASED' (the newest stable branch, but only until it
+		#    has had its first release; otherwise there's nothing to build)
+		# or 'HEAD_PLUS_UNRELEASED' (HEAD, plus UNRELEASED as above)
 		# or 'UP_TO_REL_x_STABLE' (just this branch or older)
 		# or [qw( HEAD RELx_y_STABLE etc )] (explicit list of branches)
 
@@ -421,6 +433,55 @@ my $confdir = File::Spec->rel2abs(File::Basename::dirname(__FILE__));
 		#                           default => 'PGBRANCH' },
 		#             },
 	},
+
+	# settings for module PGXSExtension: a generic module for building
+	# and installchecking one or more out-of-tree PGXS extensions
+	# against the tree under test. Add 'PGXSExtension' to the modules
+	# list above (once) to enable it; this hash supplies one entry per
+	# extension, keyed by the label used for its step/result names.
+	#
+	# per-extension settings:
+	#   url                    - git repo to clone (required)
+	#   reponame               - local mirror dir name (default: the label)
+	#   branch                 - ref to check out: a literal ref, or
+	#                            'PGBRANCH' to track the Postgres branch
+	#                            being built (default: 'HEAD')
+	#   install_use_module_db  - add USE_MODULE_DB=1 to the install step
+	#                            (default: false)
+	#   installcheck           - run 'make installcheck' (default: true)
+	#   regress_diffs          - path, relative to the extension's build
+	#                            dir, of regression.diffs on failure
+	#                            (default: 'regression.diffs')
+	#   logfile_offset         - on failure, attach only the portion of
+	#                            the postmaster logfile written during
+	#                            this extension's installcheck, rather
+	#                            than the whole file (default: false)
+	#   serialize_installcheck - take a cross-branch lock around
+	#                            installcheck; use this if the extension
+	#                            depends on a shared external resource
+	#                            that can't be exercised concurrently
+	#                            (default: false)
+	#
+	# pgxs_extensions => {
+	#     BlackholeFDW => {
+	#         url => 'https://bitbucket.org/adunstan/blackhole_fdw.git',
+	#         reponame => 'blackhole_fdw',
+	#         installcheck => 0,
+	#     },
+	#     FileTextArrayFDW => {
+	#         url => 'https://github.com/adunstan/file_text_array_fdw.git',
+	#         reponame => 'file_text_array_fdw',
+	#         branch => 'PGBRANCH',
+	#     },
+	#     RedisFDW => {
+	#         url => 'https://github.com/pg-redis-fdw/redis_fdw.git',
+	#         reponame => 'redis_fdw',
+	#         install_use_module_db => 1,
+	#         regress_diffs => 'test/regression.diffs',
+	#         logfile_offset => 1,
+	#         serialize_installcheck => 1,
+	#     },
+	# },
 
 );
 

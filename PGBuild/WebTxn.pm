@@ -22,7 +22,27 @@ use MIME::Base64;
 use Digest::SHA qw(hmac_sha256_hex);
 use JSON::PP;
 
-our ($VERSION); $VERSION = 'REL_20';
+our ($VERSION); $VERSION = 'REL_22';
+
+# retry/backoff settings for run_web_txn's result-submission POST.
+# Not exposed as build-farm.conf keys.
+use constant {    ## no critic (ProhibitConstantPragma)
+	MAX_ATTEMPTS => 6,    # 1 initial attempt + 5 retries
+	RETRY_DELAY => 60,    # seconds to wait between retries
+};
+
+# A 503 response with "Backend Fetch Failed" as its status line's reason
+# phrase indicates a transient backend-unavailable condition that is
+# worth retrying. The response body is not checked -- it's not a
+# reliable place to look for this. Everything else - other 5xx, 4xx,
+# and network-level failures (which LWP turns into a synthetic
+# response, typically 500) - is not retried.
+sub _is_retryable_failure
+{
+	my $response = shift;
+	return 0 unless $response->code == 503;
+	return $response->status_line =~ /Backend Fetch Failed/i;
+}
 
 sub run_web_txn
 {
@@ -122,7 +142,7 @@ sub run_web_txn
 	my $sig = '.256h.' . hmac_sha256_hex($content, $secret);
 
 	my $ua = LWP::UserAgent->new;
-	$ua->agent("Postgres Build Farm Reporter");
+	$ua->agent("Postgres Build Farm Reporter/$VERSION");
 	if (my $proxy = $ENV{BF_PROXY})
 	{
 		my $targetURI = URI->new($target);
@@ -133,7 +153,18 @@ sub run_web_txn
 	$request->content_type("application/x-www-form-urlencoded");
 	$request->content($content);
 
-	my $response = $ua->request($request);
+	my $response;
+	foreach my $attempt (1 .. MAX_ATTEMPTS)
+	{
+		$response = $ua->request($request);
+		last if $response->is_success;
+		last unless _is_retryable_failure($response);
+		last if $attempt == MAX_ATTEMPTS;
+		print "Web transaction got 503 Backend Fetch Failed, ",
+		  "retrying in ", RETRY_DELAY,
+		  "s (attempt $attempt of ", MAX_ATTEMPTS, ")\n";
+		sleep(RETRY_DELAY);
+	}
 
 	unless ($response->is_success)
 	{

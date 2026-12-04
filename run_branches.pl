@@ -11,7 +11,7 @@ See accompanying License file for license details
 use strict;
 use warnings;
 
-our ($VERSION); $VERSION = 'REL_20';
+our ($VERSION); $VERSION = 'REL_22';
 
 # minimum version supported
 use v5.14;    ## no critic (ProhibitVersionStrings)
@@ -148,13 +148,16 @@ my $branches_to_build = $PGBuild::conf{global}->{branches_to_build}
 # override with explicit branches if there are any
 $branches_to_build = $explicit_branches if @{$explicit_branches};
 
+## no critic (RegularExpressions::ProhibitComplexRegexes)
 unless (((ref $branches_to_build) eq 'ARRAY' && @{$branches_to_build})
 	|| (ref $branches_to_build) =~ /Regexp/i
 	|| $branches_to_build =~
-	/^(ALL|OLD|STABLE|HEAD_PLUS_LATEST\d?|UP_TO_REL\w+)$/)
+	/^(ALL|OLD|STABLE|UNRELEASED|HEAD_PLUS_UNRELEASED|HEAD_PLUS_LATEST\d?|UP_TO_REL\w+)$/
+  )
 {
 	die "no branches_to_build specified in $buildconf";
 }
+## use critic
 
 if (-e "$buildroot/$animal.force-one-run" && !$check_for_work)
 {
@@ -178,16 +181,39 @@ elsif ((ref $branches_to_build) =~ /Regexp/i)
 {
 	die "Can't check for work with regexp branches_to_build"
 	  if ($check_for_work);
+
 	# Enumerate upstream branches via ls-remote so we don't need a local
 	# checkout of any default branch (the upstream might not have one).
 	my $scm = PGBuild::SCM->new(\%PGBuild::conf);
-	my @cbranches = $scm->list_remote_branches();
-	@branches = grep { $_ =~ /$branches_to_build/ } @cbranches;
+	{
+		# pick up proxy settings if any from the config file
+		my $confenv = $PGBuild::conf{build_env};
+		local %ENV = (%ENV, %$confenv);
+		my @cbranches = $scm->list_remote_branches();
+		@branches = grep { $_ =~ /$branches_to_build/ } @cbranches;
+	}
 	$ENV{BF_CONF_BRANCHES} = join(',', "(found by regexp)", @branches);
+}
+elsif ($branches_to_build eq 'UNRELEASED'
+	|| $branches_to_build eq 'HEAD_PLUS_UNRELEASED')
+{
+	$ENV{BF_CONF_BRANCHES} = $branches_to_build;
+
+	# assumes that branches_of_interest is in order, oldest through to
+	# HEAD, so the newest stable branch is the one just before HEAD.
+	my @all_branches = get_branches_of_interest('STABLE');
+	my $newest_stable = $all_branches[-2];
+
+	@branches =
+		($newest_stable && !branch_has_release($newest_stable))
+	  ? ($newest_stable)
+	  : ();
+
+	unshift(@branches, 'HEAD') if $branches_to_build eq 'HEAD_PLUS_UNRELEASED';
 }
 elsif (
 	$branches_to_build =~
-	/^(ALL|STABLE|OLD|HEAD_PLUS_LATEST|HEAD_PLUS_LATEST(\d)|UP_TO_(REL\w+))$/ ## no critic(RegularExpressions::ProhibitComplexRegexes)
+	/^(ALL|STABLE|OLD|HEAD_PLUS_LATEST|HEAD_PLUS_LATEST(\d)|UP_TO_(REL\w+))$/  ## no critic(RegularExpressions::ProhibitComplexRegexes)
   )
 {
 	$ENV{BF_CONF_BRANCHES} = $branches_to_build;
@@ -257,6 +283,28 @@ exit 0;
 
 ##########################################################
 
+# Has this stable branch had its first release yet? PostgreSQL tags each
+# release as REL_<major>_<minor>, but pre-release tags for the still
+# unreleased major version look like REL_<major>_BETA1, REL_<major>_RC1
+# etc, so the presence of any REL_<major>_<digits> tag means a release
+# (at least the GA release) has happened.
+sub branch_has_release
+{
+	my $brch = shift;
+	return 1 unless $brch =~ /^REL_(\d+)_STABLE$/;
+	my $major = $1;
+
+	my $scm = PGBuild::SCM->new(\%PGBuild::conf);
+	my @tags;
+	{
+		# pick up proxy settings if any from the config file
+		my $confenv = $PGBuild::conf{build_env};
+		local %ENV = (%ENV, %$confenv);
+		@tags = $scm->list_remote_tags();
+	}
+	return grep { /^REL_${major}_\d+$/ } @tags;
+}
+
 sub get_branches_of_interest
 {
 	my $which = shift;
@@ -269,20 +317,28 @@ sub get_branches_of_interest
 	my $save_path = $ENV{PATH};
 	$ENV{PATH} = $PGBuild::conf{build_env}->{PATH}
 	  if ($PGBuild::conf{build_env}->{PATH});
-	(my $url = $PGBuild::conf{target}) =~
-	  s/cgi-bin.*/branches_of_interest.json/;
+	my $url;
+	if ($PGBuild::conf{branches_target})
+	{
+		$url = $PGBuild::conf{branches_target};
+	}
+	else
+	{
+		($url = $PGBuild::conf{target}) =~
+		  s/cgi-bin.*/branches_of_interest.json/;
+	}
 	$url =~ s/branches_of_interest/old_branches_of_interest/
 	  if $which eq 'OLD';
 	my $branches_of_interest;
 
 	my $have_msys_https = $url !~ /^https:/;  # if not needed, assume it's there
 
-	if ($^O eq 'msys' && !$have_msys_https)
+	if (osname() eq 'msys' && !$have_msys_https)
 	{
 		eval { require LWP::Protocol::https; };
 		$have_msys_https = 1 unless $@;
 	}
-	if ($^O eq 'msys' && !$have_msys_https)
+	if (osname() eq 'msys' && !$have_msys_https)
 	{
 		# msys: use perl in PATH if necessary
 		$branches_of_interest = `perl -MLWP::Simple -e "getprint(q{$url})"`;
@@ -293,7 +349,7 @@ sub get_branches_of_interest
 		# make sure we have https protocol support if it's required
 		require LWP::Protocol::https if $url =~ /^https:/;
 		my $ua = LWP::UserAgent->new;
-		$ua->agent("Postgres Build Farm Reporter");
+		$ua->agent("Postgres Build Farm Reporter/$VERSION");
 		if (my $proxy = $ENV{BF_PROXY})
 		{
 			my $targetURI = URI->new($url);
@@ -485,6 +541,15 @@ sub apply_filters
 	my @filt_branches = @_;
 	my @thrbranches;
 
+	# If the PatchStack module is configured we cannot decide here whether a
+	# branch is up to date: the patch series may have moved even when the
+	# upstream tip (the only thing we can see at this point) has not. Pruning
+	# on the upstream gitref alone would suppress those runs, so defer the
+	# decision to run_build.pl, where PatchStack's need-run hook can force a
+	# run when the series changes.
+	my $has_patch_stack =
+	  grep { $_ eq 'PatchStack' } @{ $PGBuild::conf{modules} };
+
 	# remove up to date branches unless they are forced
 	foreach my $brnch (@filt_branches)
 	{
@@ -506,6 +571,7 @@ sub apply_filters
 		}
 
 		if (   $gitref
+			&& !$has_patch_stack
 			&& -e "$buildroot/$brnch/$animal.lastrun-logs/githead.log"
 			&& !$PGBuild::Options::forcerun
 			&& !-e "$buildroot/$brnch/$animal.force-one-run")

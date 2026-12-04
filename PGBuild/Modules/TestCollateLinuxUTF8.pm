@@ -22,7 +22,7 @@ use Fcntl qw(:seek);
 use strict;
 use warnings;
 
-our ($VERSION); $VERSION = 'REL_20';
+our ($VERSION); $VERSION = 'REL_22';
 
 my $hooks = { 'installcheck' => \&installcheck, };
 
@@ -40,7 +40,7 @@ sub setup
 	return unless ref $locales eq 'ARRAY';
 	foreach my $locale (@$locales)
 	{
-		next unless $locale =~ /utf8$/i;
+		next unless locale_is_utf8($locale->{label});
 		$found = 1;
 		last;
 	}
@@ -76,7 +76,7 @@ sub installcheck
 	  ($branch ne 'HEAD' && $branch lt 'REL9_5') ? 'psqldir' : 'bindir';
 	my $installdir = "$buildroot/inst";
 
-	return unless $locale =~ /utf8$/i;
+	return unless locale_is_utf8($locale);
 
 	return unless step_wanted("installcheck-collate-$locale");
 
@@ -109,7 +109,10 @@ sub installcheck
 
 	my $log = PGBuild::Log->new("install-check-collate-$locale");
 
-	my @logfiles = ("$pgsql/src/test/regress/regression.diffs", "inst/logfile");
+	my @logfiles = ("$pgsql/src/test/regress/regression.diffs");
+	push(@logfiles, "inst/logfile")
+	  if $status
+	  || PGBuild::Log::has_valgrind_errors("inst/logfile", $logpos);
 	foreach my $logfile (@logfiles)
 	{
 		my $lpos = 0;

@@ -35,7 +35,7 @@ See accompanying License file for license details
 use strict;
 use warnings;
 
-our ($VERSION); $VERSION = 'REL_20';
+our ($VERSION); $VERSION = 'REL_22';
 
 # minimum version supported
 use v5.14;    ## no critic (ProhibitVersionStrings)
@@ -109,7 +109,7 @@ $send_result_routine = \&send_res;
 # so the next run can start clean.
 
 # can't rely on USR1 being present on Windows
-my @usig = $Config{osname} !~ /msys|MSWin/ ? qw(USR1) : ();
+my @usig = osname() !~ /msys|MSWin/ ? qw(USR1) : ();
 foreach my $sig (qw(INT TERM HUP QUIT), @usig)
 {
 	$SIG{$sig} = \&interrupt_exit;
@@ -213,14 +213,14 @@ my (
 $meson_test_timeout //= 3;
 
 # default is 4 hours, except on Windows, where it doesn't work
-if ($Config{osname} !~ /msys|MSWin/)
+if (osname() !~ /msys|MSWin/)
 {
 	$wait_timeout //= 4 * 60 * 60;
 }
 else
 {
 	print "wait_timeout not supported on Windows, ignoring\n"
-	  if  ($wait_timeout || 0 > 0);
+	  if ($wait_timeout || 0 > 0);
 	$wait_timeout = 0;
 }
 
@@ -273,6 +273,12 @@ my $scm_timeout_secs = $PGBuild::conf{scm_timeout_secs}
 print scalar(localtime()), ": buildfarm run for $animal:$branch starting\n"
   if $verbose;
 
+# $using_meson isn't finalized until finalize_build_system() runs (we need
+# the checked-out source to know if meson.build exists), so this is only a
+# tentative forcing of vpath for the checkout/path-setup code that runs
+# before then. Keep the pre-forcing value so finalize_build_system() can
+# correct $use_vpath if the tentative $using_meson turns out to be wrong.
+my $configured_vpath = $use_vpath;
 $use_vpath ||= $using_meson;
 
 if (ref($force_every) eq 'HASH')
@@ -316,6 +322,14 @@ if ($from_source || $from_source_clean)
 	$from_source = abs_path($from_source)
 	  unless File::Spec->file_name_is_absolute($from_source);
 
+	# the source tree is already available under --from-source, so settle
+	# $using_meson/$use_vpath now rather than waiting for
+	# finalize_build_system() - otherwise the vpath-object-file check just
+	# below, and $pgsql/module setup further down, would all still see the
+	# stale tentative guess for animals that prefer meson but are building
+	# a branch with no meson.build.
+	finalize_vpath($from_source);
+
 	# we need to know where the lock should go, so unless
 	# they have explicitly said the branch let them know where
 	# things are going.
@@ -339,9 +353,16 @@ if ($from_source || $from_source_clean)
 	}
 }
 
-my @locales;
-@locales = @{ $PGBuild::conf{locales} } if exists $PGBuild::conf{locales};
-unshift(@locales, 'C') unless grep { $_ eq "C" } @locales;
+# Records, not strings: see PGBuild::Utils::normalize_locales. Written
+# back to the config as well, because TestCollateLinuxUTF8's setup routine
+# reads this list directly, and locale_is_utf8() reads it on behalf of
+# both that module and TestICU. Keep what the owner actually wrote (if
+# anything) so the reported Script_Config shows their config, not the
+# normalized records; get_script_config_dump() puts it back.
+my $had_locales_config = exists $PGBuild::conf{locales};
+my $orig_locales_config = $PGBuild::conf{locales};
+my @locales = normalize_locales($PGBuild::conf{locales});
+$PGBuild::conf{locales} = [@locales];
 
 # sanity checks
 # several people have run into these
@@ -374,7 +395,7 @@ my $use_auxpath = undef;
 
 unless ($nosend)
 {
-	if ($Config{osname} eq 'msys' && $target =~ /^https/)
+	if (osname() eq 'msys' && $target =~ /^https/)
 	{
 		eval { require LWP::Protocol::https; };
 		if ($@)
@@ -395,10 +416,11 @@ $st_prefix = $testmode ? "$animal-test." : "$animal.";
 # set environment from config
 while (my ($envkey, $envval) = each %{ $PGBuild::conf{build_env} })
 {
-	# ignore this setting for branches older than 13
+	# ignore this setting for branches older than 15
+	# it was enabled in 13 but TAP tests only worked from 15
 	next
 	  if $envkey eq 'PG_TEST_USE_UNIX_SOCKETS'
-	  && $branch lt "REL_13_STABLE"
+	  && $branch lt "REL_15_STABLE"
 	  && $branch ne 'HEAD';
 	$ENV{$envkey} = $envval;
 }
@@ -461,7 +483,7 @@ $tmpdir = File::Temp::tempdir(
 umask $oldmask unless $using_msvc;
 
 my $vtmpdir = $tmpdir;
-if ($Config{osname} =~ /msys/i)
+if (osname() =~ /msys/i)
 {
 	$tmpdir = `cygpath -a -m $tmpdir`;
 	chomp $tmpdir;
@@ -484,21 +506,7 @@ foreach my $oldfile (glob("last*"))
 }
 
 # cleanup old kept error directories. First prune by number
-if (looks_like_number($keep_errs) && $keep_errs >= 0)
-{
-	foreach my $pref ('inst', 'pgsql')
-	{
-		# relies on glob returning data in name order, so essentially date order
-		my @dirs = glob("${pref}keep.*");
-		my $k = $keep_errs < @dirs ? $keep_errs : @dirs;
-		splice(@dirs, -$k) if $k > 0;
-		foreach my $dir (@dirs)
-		{
-			next unless -d $dir;
-			rmtree($dir);
-		}
-	}
-}
+prune_kept_error_trees();
 
 # then prune by age - 10 days should be plenty
 foreach my $kdir (glob("instkeep.* pgsqlkeep.*"))
@@ -511,14 +519,7 @@ foreach my $kdir (glob("instkeep.* pgsqlkeep.*"))
 $branch_root = getcwd();
 
 my $pgsql;
-if ($from_source)
-{
-	$pgsql = $use_vpath ? "$branch_root/pgsql.build" : $from_source;
-}
-else
-{
-	$pgsql = $scm->get_build_path($use_vpath || $using_meson);
-}
+$pgsql = compute_pgsql_path();
 
 # set up modules
 foreach my $module (@{ $PGBuild::conf{modules} })
@@ -680,8 +681,9 @@ END
 		{
 			chdir $installdir;
 			system(qq{"bin/pg_ctl" -D data stop >$devnull 2>&1});
-			foreach my $loc (@locales)
+			foreach my $lrec (@locales)
 			{
+				my $loc = $lrec->{label};
 				next unless -d "data-$loc";
 				system(qq{"bin/pg_ctl" -D "data-$loc" stop >$devnull 2>&1});
 			}
@@ -702,6 +704,7 @@ END
 					print "error renaming 'inst' to 'instkeep.$timestr': $!";
 				}
 			}
+			prune_kept_error_trees();
 		}
 		else
 		{
@@ -798,6 +801,7 @@ my $last_status;
 my $last_run_snap;
 my $last_success_snap;
 my $current_snap;
+my $failed_stage_log;
 my @filtered_files;
 my $savescmlog = "";
 
@@ -827,21 +831,6 @@ elsif (!$from_source)
 	  if $scm_timeout_secs;
 
 	$savescmlog = $scm->checkout($branch);
-	$steps_completed = "SCM-checkout";
-
-	process_module_hooks('checkout', $savescmlog);
-
-	if ($timeout_pid)
-	{
-
-		# don't kill me, I finished in time
-		if (kill(SIGTERM, $timeout_pid))
-		{
-
-			# reap the zombie
-			waitpid($timeout_pid, 0);
-		}
-	}
 
 	print time_str(), "checking if build run needed ...\n"
 	  if $verbose && !($testmode || $from_source);
@@ -876,6 +865,24 @@ elsif (!$from_source)
 		\$current_snap, $last_run_snap, $last_success_snap,
 		\@changed_files, \@changed_since_success
 	);
+
+	# defer processing module checkout until after the find_changed.
+	# modules like PatchStack can add commits that will cause problems
+	process_module_hooks('checkout', $savescmlog);
+
+	if ($timeout_pid)
+	{
+
+		# don't kill me, I finished in time
+		if (kill(SIGTERM, $timeout_pid))
+		{
+
+			# reap the zombie
+			waitpid($timeout_pid, 0);
+		}
+	}
+
+	$steps_completed = "SCM-checkout";
 
 	#ignore changes to files specified by the trigger exclude filter, if any
 	if (defined($trigger_exclude))
@@ -923,8 +930,20 @@ cleanlogs() unless ($from_source_clean || !step_wanted('configure'));
 writelog('SCM-checkout', $savescmlog) unless $from_source;
 $scm->log_id($idname) unless $from_source;
 
+# modules such as PatchStack may have per-stage log files to write
+# (e.g. patch_stack.log) from data gathered during the 'checkout' hook
+# above; that hook runs before cleanlogs() empties lastrun-logs, so the
+# actual write is deferred to this hook, which runs after cleanlogs()
+process_module_hooks('post-checkout-log') unless $from_source;
+
 # now we have the code we can determine the build system to use
 finalize_build_system($from_source || "$branch_root/" . $scm->{target});
+
+# $use_vpath may have been corrected above once $using_meson was finalized
+# (e.g. an MSVC animal that prefers meson falling back to the legacy MSVC
+# build on a branch with no meson.build), so recompute $pgsql to match;
+# otherwise it would still point at the stale pre-finalization path.
+$pgsql = compute_pgsql_path();
 
 # copy/create according to vpath/scm settings
 
@@ -1019,15 +1038,17 @@ else
 	run_misc_tests();
 }
 
-foreach my $locale (@locales)
+foreach my $lrec (@locales)
 {
 	last unless step_wanted('install');
 
+	# Everything below identifies the cluster by its label. Only initdb
+	# needs the locale and encoding themselves.
+	my $locale = $lrec->{label};
+
 	print time_str(), "setting up db cluster ($locale)...\n" if $verbose;
 
-	initdb($locale);
-
-	$locale =~ s/\s/-/g;
+	initdb($lrec);
 
 	do
 	{
@@ -1035,7 +1056,7 @@ foreach my $locale (@locales)
 		delete $ENV{TMPDIR} unless defined $ENV{TMPDIR};
 
 		local %ENV = %ENV;
-		if (!$using_msvc && $Config{osname} !~ /msys|MSWin/)
+		if (!$using_msvc && osname() !~ /msys|MSWin/)
 		{
 			$ENV{PGHOST} = $tmpdir;
 		}
@@ -1200,6 +1221,25 @@ exit;
 
 ############## end of main program ###########################
 
+# remove kept error directories beyond the number configured to keep
+sub prune_kept_error_trees
+{
+	return unless (looks_like_number($keep_errs) && $keep_errs >= 0);
+	foreach my $pref ('inst', 'pgsql')
+	{
+		# relies on glob returning data in name order, so essentially date order
+		my @dirs = glob("${pref}keep.*");
+		my $k = $keep_errs < @dirs ? $keep_errs : @dirs;
+		splice(@dirs, -$k) if $k > 0;
+		foreach my $dir (@dirs)
+		{
+			next unless -d $dir;
+			rmtree($dir);
+		}
+	}
+	return;
+}
+
 sub print_help
 {
 	print qq!
@@ -1301,12 +1341,23 @@ sub check_make
 	return 'OK';
 }
 
-# Called after the source is in place (either checked out, or pre-existing
-# under --from-source). Finalizes the tentative $using_meson decision: if
-# the source tree has no meson.build we silently fall back.
-# Also does the config_opts/meson_opts cleanup and the GNU-make /
-# MSVC checks that depend on the final answer.
-sub finalize_build_system
+# Computes the build directory: the vpath/meson build dir when vpath is in
+# play, otherwise the from-source tree or SCM checkout path directly. Must
+# be recomputed whenever $use_vpath/$using_meson change (see finalize_vpath
+# and its callers).
+sub compute_pgsql_path
+{
+	return $from_source
+	  ? ($use_vpath ? "$branch_root/pgsql.build" : $from_source)
+	  : $scm->get_build_path($use_vpath || $using_meson);
+}
+
+# Settles $using_meson/$use_vpath from their tentative pre-checkout guesses
+# once the source tree ($src) is known, by checking whether it actually has
+# meson.build. Idempotent - safe to call more than once for the same $src,
+# which lets --from-source settle this before $pgsql/modules are set up
+# while finalize_build_system() still redoes it (harmlessly) later.
+sub finalize_vpath
 {
 	my $src = shift;
 	my $has_meson_build = $src && -e "$src/meson.build";
@@ -1315,6 +1366,23 @@ sub finalize_build_system
 	# regardless of what the config or branch-age check said. Fall back to
 	# autoconf silently.
 	$using_meson = undef unless $has_meson_build;
+
+	# Redo the vpath forcing now $using_meson is final, so a branch that
+	# turned out not to have meson.build doesn't keep the vpath forcing
+	# from the earlier tentative guess (e.g. old branches on an animal
+	# that otherwise prefers meson).
+	$use_vpath = $configured_vpath || $using_meson;
+	return;
+}
+
+# Called after the source is in place (either checked out, or pre-existing
+# under --from-source). Finalizes the tentative $using_meson/$use_vpath
+# decision via finalize_vpath(). Also does the config_opts/meson_opts
+# cleanup and the GNU-make / MSVC checks that depend on the final answer.
+sub finalize_build_system
+{
+	my $src = shift;
+	finalize_vpath($src);
 
 	if ($using_meson)
 	{
@@ -1589,7 +1657,8 @@ sub make_testmodules_install
 
 sub initdb
 {
-	my $locale = shift;
+	my $lrec = shift;
+	my $locale = $lrec->{label};
 	$started_times = 0;
 	my @initout;
 
@@ -1597,9 +1666,12 @@ sub initdb
 
 	chdir $installdir;
 
-	my $initdbopts = qq{-A trust -U buildfarm --locale="$locale"};
+	my $initdbopts = qq{-A trust -U buildfarm --locale="$lrec->{locale}"};
 
-	$locale =~ s/\s/-/g;
+	# Only when the config asked for one. Otherwise initdb derives the
+	# encoding from the locale, which is what it has always done here.
+	$initdbopts .= qq{ --encoding="$lrec->{encoding}"}
+	  if defined $lrec->{encoding};
 
 	if ($use_discard_caches && ($branch eq 'HEAD' || $branch ge 'REL_14'))
 	{
@@ -1619,7 +1691,7 @@ sub initdb
 		print $handle "\n# Configuration added by buildfarm client\n\n";
 
 		if ($ENV{PG_TEST_USE_UNIX_SOCKETS}
-			|| (!$using_msvc && $Config{osname} !~ /msys|MSWin/))
+			|| (!$using_msvc && osname() !~ /msys|MSWin/))
 		{
 			# postgres treats backslash as escape
 			my $tmpd = $tmpdir;
@@ -1643,7 +1715,7 @@ sub initdb
 		close($handle);
 
 		if (!$ENV{PG_TEST_USE_UNIX_SOCKETS}
-			&& ($using_msvc || $Config{osname} =~ /msys|MSWin/))
+			&& ($using_msvc || osname() =~ /msys|MSWin/))
 		{
 			my $pg_regress;
 
@@ -1693,7 +1765,7 @@ sub _meson_env
 	  LANG LC_CTYPE LC_COLLATE LC_MESSAGES LC_MONETARY LC_NUMERIC LC_TIME
 	  PGUSER PGHOST PG_TEST_PORT_DIR PG_TEST_EXTRA
 	  PG_TEST_USE_UNIX_SOCKETS PG_REGRESS_SOCK_DIR
-	  SystemRoot TEMP TMP MSYS TZ
+	  SystemRoot TEMP TMP TMPDIR MSYS TZ
 	  TEMP_CONFIG  PGCTLTIMEOUT
 	  USER USERNAME USERDOMAIN);
 
@@ -1733,9 +1805,9 @@ sub start_db
 	{
 
 		# give Windows some breathing room if necessary
-		sleep(5) if $Config{osname} =~ /msys|MSWin|cygwin/;
+		sleep(5) if osname() =~ /msys|MSWin|cygwin/;
 		unlink "$installdir/logfile";
-		sleep(5) if $Config{osname} =~ /msys|MSWin|cygwin/;
+		sleep(5) if osname() =~ /msys|MSWin|cygwin/;
 	}
 
 	if ($use_valgrind)
@@ -1903,10 +1975,10 @@ sub make_install_check
 	my @logfiles = (
 		"$pgsql/src/test/regress/regression.diffs",
 		"$pgsql/testrun/regress-running/regress/regression.diffs",
-		$status ? ("inst/logfile") : ()
+		"inst/logfile"
 	);
 	my $log = PGBuild::Log->new("check");
-	$log->add_log($_) foreach (@logfiles);
+	$log->add_logs($status, @logfiles);
 	if ($status)
 	{
 		my @trace =
@@ -1948,8 +2020,7 @@ sub make_contrib_install_check
 	my $status = $? >> 8;
 	my @logs = glob("$pgsql/contrib/*/regression.diffs");
 	my $log = PGBuild::Log->new("contrib_install_check");
-	$log->add_log("inst/logfile") if $status;
-	$log->add_log($_) foreach (@logs);
+	$log->add_logs($status, "inst/logfile", @logs);
 	if ($status)
 	{
 		my @trace =
@@ -1968,6 +2039,7 @@ sub make_contrib_install_check
 sub meson_test_setup
 {
 	return unless step_wanted("check");
+
 	# we run test setup separately so we can pass test arguments
 	# in the check stage
 	local %ENV = _meson_env();
@@ -2232,11 +2304,12 @@ sub make_misc_check
 
 		# skip redundant TAP tests which are called elsewhere
 		my @out = run_log("cd $dir && $make $instflags TAP_TESTS= check");
-		$status ||= $? >> 8;
+		my $module_status = $? >> 8;
+		$status ||= $module_status;
 		push(@checklog, "=========== Module $test check =============\n", @out);
 		my @logs =
 		  glob("$dir/*.diffs $dir/*/*.diffs $dir/log/*.log $dir/*/log/*.log");
-		$log->add_log($_) foreach (@logs);
+		$log->add_logs($module_status, @logs);
 	}
 	push(@checklog, $log->log_string);
 	return unless ($status || @checklog);
@@ -2280,8 +2353,8 @@ sub make_testmodules_install_check
 		glob("$pgsql/src/test/modules/*/regression.diffs"),
 		glob("$pgsql/src/test/modules/*/tmp_check/log/*")
 	);
-	push(@logs, "inst/logfile") if $status;
-	$log->add_log($_) foreach (@logs);
+	push(@logs, "inst/logfile");
+	$log->add_logs($status, @logs);
 	if ($status)
 	{
 		my @trace = get_stack_trace("$installdir/bin", "$installdir/data");
@@ -2317,9 +2390,9 @@ sub make_pl_install_check
 		glob("$pgsql/src/pl/*/regression.diffs"),
 		glob("$pgsql/src/pl/*/*/regression.diffs")
 	);
-	push(@logs, "inst/logfile") if $status;
+	push(@logs, "inst/logfile");
 	my $log = PGBuild::Log->new("pl-installcheck-$locale");
-	$log->add_log($_) foreach (@logs);
+	$log->add_logs($status, @logs);
 	if ($status)
 	{
 		my @trace =
@@ -2362,12 +2435,12 @@ sub make_isolation_check
 
 	# get the log files and the regression diffs
 	my @logs = glob("$pgsql/src/test/isolation/log/*.log");
-	push(@logs, "inst/logfile") if $status;
+	push(@logs, "inst/logfile");
 	unshift(@logs, "$pgsql/src/test/isolation/regression.diffs")
 	  if (-e "$pgsql/src/test/isolation/regression.diffs");
 	unshift(@logs, "$pgsql/src/test/isolation/output_iso/regression.diffs")
 	  if (-e "$pgsql/src/test/isolation/output_iso/regression.diffs");
-	$log->add_log($_) foreach (@logs);
+	$log->add_logs($status, @logs);
 	if ($status)
 	{
 		my @trace =
@@ -2396,7 +2469,7 @@ sub run_tap_test
 
 	# fix path temporarily on msys
 	my $save_path = $ENV{PATH};
-	if ($Config{osname} eq 'msys' && $branch ne 'HEAD' && $branch lt 'REL_10')
+	if (osname() eq 'msys' && $branch ne 'HEAD' && $branch lt 'REL_10')
 	{
 		my $perlpathdir = dirname($Config{perlpath});
 		$ENV{PATH} = "$perlpathdir:$ENV{PATH}";
@@ -2426,8 +2499,15 @@ sub run_tap_test
 	{
 		my $instflags = $temp_inst_ok ? "NO_TEMP_INSTALL=yes" : "";
 
-		@makeout =
-		  run_log("cd $dir && $make NO_LOCALE=1 $pflags $instflags $taptarget");
+		my $flags = "$pflags $instflags";
+
+		# From release 12, "make check" in a PGXS module also runs its
+		# REGRESS and ISOLATION suites, which are run elsewhere. Run only
+		# the TAP tests here.
+		$flags .= " REGRESS= ISOLATION="
+		  if ($branch eq 'HEAD' || $branch ge 'REL_12');
+
+		@makeout = run_log("cd $dir && $make NO_LOCALE=1 $flags $taptarget");
 	}
 
 	my $status = $? >> 8;
@@ -2439,7 +2519,7 @@ sub run_tap_test
 
 	my @logs = glob("$dir/tmp_check/log/* $dir/log/*");
 
-	$log->add_log($_) foreach (@logs);
+	$log->add_logs($status, @logs);
 
 	if ($status)
 	{
@@ -2509,7 +2589,7 @@ sub run_misc_tests
 	{
 		next
 		  if $test eq 'authentication'
-		  && ($using_msvc || $Config{osname} eq 'msys');
+		  && ($using_msvc || osname() eq 'msys');
 		next unless -d "$pgsql/src/test/$test/t";
 		next unless step_wanted("misc-$test");
 		print time_str(), "running test misc-$test ...\n" if $verbose;
@@ -2547,7 +2627,7 @@ sub run_misc_tests
 		my $testname = basename($testdir);
 
 		# can't test it if we haven't built it
-		my @obj =  glob("$testdir/*.o $testdir/*.obj");
+		my @obj = glob("$testdir/*.o $testdir/*.obj");
 		next unless scalar @obj;
 
 		# skip sepgsql unless it's marked for testing
@@ -2620,7 +2700,9 @@ sub make_check
 	  );
 	unshift @logs, "$_/regression.diffs"
 	  foreach ("$pgsql/src/test/regress", "$pgsql/testrun/regress/regress");
-	$log->add_log($_) foreach (@logs);
+
+	# meson output is unchanged for now
+	$log->add_logs($status || $using_meson, @logs);
 	my $base = "$pgsql/src/test/regress/tmp_check";
 	if ($status)
 	{
@@ -2677,7 +2759,7 @@ sub make_ecpg_check
 	my @logs = glob("$ecpg_dir/test/log/*.log");
 	unshift(@logs, "$ecpg_dir/test/regression.diffs")
 	  if (-e "$ecpg_dir/test/regression.diffs");
-	$log->add_log($_) foreach (@logs);
+	$log->add_logs($status, @logs);
 	if ($status)
 	{
 		my $base = "$ecpg_dir/test/regress/tmp_check";
@@ -2716,7 +2798,7 @@ sub find_typedefs
 	# work around the fact that ucrt/binutils objdump is far slower
 	# than the one in msys/binutils
 	local $ENV{PATH} = $ENV{PATH};
-	$ENV{PATH} = "/usr/bin:$ENV{PATH}" if $Config{osname} eq 'msys';
+	$ENV{PATH} = "/usr/bin:$ENV{PATH}" if osname() eq 'msys';
 
 	my ($hostobjdump) = grep { /--host=/ } @$config_opts;
 	$hostobjdump ||= "";
@@ -3170,8 +3252,11 @@ sub archive_report
 	mkpath $dest;
 	my ($sec, $min, $hour, $mday, $mon, $year, $wday, $yday, $isdst) =
 	  localtime(time);
-	my $suffix = sprintf("%.4d%.2d%.2d:%.2d%.2d%.2d",
-		$year + 1900, $mon + 1, $mday, $hour, $min, $sec);
+	my $suffix = sprintf(
+		"%.4d%.2d%.2d:%.2d%.2d%.2d",
+		$year + 1900,
+		$mon + 1, $mday, $hour, $min, $sec
+	);
 
 	my $fname = basename $report;
 	copy $report, "$dest/$fname.$suffix";
@@ -3246,6 +3331,18 @@ sub send_res
 	my $full_log = $log;
 	$log = ["log too long - see stage log\n"] if $loglen > 20_000_000;
 
+	# stage logs are not sent for these stages
+	my $send_stage_logs = $stage !~ /CVS|Git|SCM|Pre-run-port-check/;
+
+	# If the log is exactly what is in a stage log, which the server gets
+	# anyway, just name that stage log in the config instead of sending
+	# the log again.
+	if ($stage ne 'OK' && $send_stage_logs)
+	{
+		$failed_stage_log = written_log_file($full_log);
+		$log = [] if $failed_stage_log;
+	}
+
 	unshift(@$log,
 		"Last file mtime in snapshot: ",
 		scalar(gmtime($current_snap)),
@@ -3265,7 +3362,7 @@ sub send_res
 	{
 		$confsum = $saved_config;
 	}
-	elsif ($stage !~ /CVS|Git|SCM|Pre-run-port-check/)
+	elsif ($send_stage_logs)
 	{
 		$confsum = get_config_summary();
 	}
@@ -3314,10 +3411,11 @@ sub send_res
 		}
 	}
 
-	if ($stage !~ /CVS|Git|SCM|Pre-run-port-check/)
+	if ($send_stage_logs)
 	{
 
 		chdir($lrname);
+
 		# update lastcommand.log's timestamps to right now if we timed out,
 		# so the run time shown is realistic
 		utime(undef, undef, "lastcommand.log");
@@ -3433,6 +3531,18 @@ sub get_script_config_dump
 		bf_perl_version => "$Config{version}",
 	};
 	delete $conf->{secret};
+
+	# Report locales as the owner wrote it, not as normalize_locales()
+	# turned it into for run-time use, and don't report a key the owner
+	# never set.
+	if ($had_locales_config)
+	{
+		$conf->{locales} = $orig_locales_config;
+	}
+	else
+	{
+		delete $conf->{locales};
+	}
 	my @modkeys = grep { /^PGBuild/ } keys %INC;
 	foreach (@modkeys)
 	{
@@ -3447,6 +3557,7 @@ sub get_script_config_dump
 		eval $str;
 	}
 	$conf->{module_versions} = \%versions;
+	$conf->{failed_stage_log} = $failed_stage_log if $failed_stage_log;
 	$conf->{skip_steps} = join(" ", keys %skip_steps) if %skip_steps;
 	$conf->{only_steps} = join(" ", keys %only_steps) if %only_steps;
 	no warnings qw(once);    # silence old perls about following line
@@ -3490,6 +3601,7 @@ sub wait_timeout
 		$SIG{$sig} = 'DEFAULT';
 	}
 	$SIG{'TERM'} = \&silent_terminate;
+
 	# loop to absorb any unexpected signals without dying early
 	my $end_time = time + $wait_time;
 	while (time < $end_time)

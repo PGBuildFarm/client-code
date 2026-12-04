@@ -18,7 +18,7 @@ package PGBuild::SCM;
 use strict;
 use warnings;
 
-our ($VERSION); $VERSION = 'REL_20';
+our ($VERSION); $VERSION = 'REL_22';
 
 # factory function to return the right subclass
 sub new
@@ -149,7 +149,7 @@ sub check_access
 	my $cvspass;
 	my $loginfound = 0;
 	my $srvr;
-	(undef,, undef, $srvr, undef) = split(/:/, $self->{cvsrepo});
+	(undef, undef, $srvr, undef) = split(/:/, $self->{cvsrepo});
 	my $qsrvr = quotemeta($srvr);
 	if (open($cvspass, '<', glob("~/.cvspass")))
 	{
@@ -620,9 +620,9 @@ sub log_id
 sub have_symlink
 {
 	my $self = shift;
-	$self->{have_symlink} = 1 unless $^O eq 'msys' || $^O eq 'MSWin32';
+	$self->{have_symlink} = 1 unless osname() eq 'msys' || $^O eq 'MSWin32';
 	return $self->{have_symlink} if exists $self->{have_symlink};
-	if ($^O eq 'msys')
+	if (osname() eq 'msys')
 	{
 		my $symlink_exists = eval { symlink("", ""); 1 };
 		unless ($symlink_exists)
@@ -881,13 +881,28 @@ sub _create_or_update_mirror
 			if (!$status)
 			{
 				my $ref = (grep { m!ref: .*\s+HEAD! } @remote_def)[0];
-				$ref =~ s/.*?ref: //;
-				$ref =~ s/\s+HEAD.*//;
-				system(
-					qq{git --git-dir="$self->{mirror}" symbolic-ref HEAD $ref});
 
-				# failure here is local, thus not an ignore-mirror-failure
-				$status = $? >> 8;
+				# If the upstream has no usable symbolic HEAD (e.g. repos
+				# that only ship release branches and no master/main),
+				# there's no default branch to align the mirror with.
+				# Skip quietly.
+				if (defined $ref)
+				{
+					$ref =~ s/.*?ref: //;
+					$ref =~ s/\s+HEAD.*//;
+					system(
+						qq{git --git-dir="$self->{mirror}" symbolic-ref HEAD $ref}
+					);
+
+					# failure here is local, thus not an
+					# ignore-mirror-failure
+					$status = $? >> 8;
+				}
+				elsif ($verbose)
+				{
+					print "no remote default branch for mirror; "
+					  . "skipping default-branch alignment\n";
+				}
 			}
 			elsif ($self->{ignore_mirror_failure})
 			{
@@ -958,7 +973,7 @@ sub _setup_new_head
 	# "remote HEAD refers to nonexistent ref" warning (we check out our own
 	# branch after the clone regardless).
 	my $clone =
-	  qq{git -c init.defaultBranch=bf_HEAD clone -q --no-checkout }
+		qq{git -c init.defaultBranch=bf_HEAD clone -q --no-checkout }
 	  . qq{$base "$head/$target"};
 	print "running ", $clone, "\n";
 	my @clonelog = run_log($clone);
@@ -968,6 +983,14 @@ sub _setup_new_head
 	{
 		my $savedir = getcwd();
 		chdir "$head/$target";
+
+		# Disable auto-maintenance here too (see checkout()) so there's
+		# no window before the next checkout() sets it. gc.auto alone
+		# isn't enough: on current git, git-am/commit/fetch trigger
+		# maintenance via "git maintenance run --auto", which is gated
+		# by maintenance.auto, not gc.auto.
+		system(qq{git config gc.auto 0});
+		system(qq{git config maintenance.auto 0});
 
 		# On a fresh clone the current branch should be the upstream default.
 		# It may not exist, though: some repos ship only release branches
@@ -1060,8 +1083,7 @@ sub _setup_new_workdir
 	}
 	else
 	{
-		@colog =
-		  run_log("git checkout -f -b $local --track origin/$branch");
+		@colog = run_log("git checkout -f -b $local --track origin/$branch");
 	}
 
 	# Make sure the branch we just checked out is up to date.
@@ -1092,14 +1114,27 @@ sub _setup_new_basedir
 	$base = abs_path($base) if $base =~ m!^[/\\]!;
 
 	# see _setup_new_head for the rationale for these flags
-	my @clonelog = run_log(
-		"git -c init.defaultBranch=bf_HEAD clone -q --no-checkout "
+	my @clonelog =
+	  run_log("git -c init.defaultBranch=bf_HEAD clone -q --no-checkout "
 		  . "$reference $base $target");
 	push(@gitlog, @clonelog);
 	$status = $? >> 8;
 	if (!$status)
 	{
 		chdir $target;
+
+		# This clone isn't shared with any workdir, but it still gets
+		# the periodic explicit "git gc" in _update_target(), and
+		# PatchStack's git-am burst can still trigger "git maintenance
+		# run --auto --detach" internally on current git (gc.auto does
+		# not gate that, only maintenance.auto does -- see checkout()
+		# and _setup_new_head() for the full rationale). A detached
+		# auto-maintenance still running when that explicit gc fires can
+		# corrupt this repo's own pack directory even with nothing else
+		# sharing it. HEAD always takes this path, never the workdir
+		# one, so this is the only place that ever sets it for HEAD.
+		system(qq{git config gc.auto 0});
+		system(qq{git config maintenance.auto 0});
 
 		my $rbranch = $branch;
 
@@ -1109,10 +1144,11 @@ sub _setup_new_basedir
 			chomp $rbranch;
 		}
 
-		my $local = ($branch eq 'HEAD') ? 'bf_HEAD'
+		my $local =
+		  ($branch eq 'HEAD')
+		  ? 'bf_HEAD'
 		  : "$self->{bf_prefix}$branch";
-		my @colog =
-		  run_log("git checkout -b $local --track origin/$rbranch");
+		my @colog = run_log("git checkout -b $local --track origin/$rbranch");
 		push(@gitlog, @colog);
 		chdir "..";
 	}
@@ -1232,15 +1268,41 @@ sub checkout
 
 	if (   $self->{use_workdirs}
 		&& !defined($self->{reference})
-		&& -d '../HEAD/'
 		&& $self->have_symlink())
 	{
+		# Don't gate the lock on '../HEAD' already existing: on a fresh
+		# or just-wiped buildroot it doesn't yet, and whichever branch
+		# gets there first still needs to clone it under _setup_new_head.
+		# Without the lock, two branches can race to clone into the same
+		# $buildroot/HEAD/$target at once.
+		mkdir '../HEAD' unless -d '../HEAD';
 		open($lockfile, ">", "../HEAD/checkout.LCK")
 		  || die "opening checkout lockfile: $!";
 
 		# no LOCK_NB here so we wait for the lock
 		die "acquiring lock on $self->{build_root}/HEAD/checkout.LCK"
 		  unless flock($lockfile, LOCK_EX);
+
+		# Workdirs symlink objects/ and config to this clone but not
+		# gc.pid, so git's own anti-concurrent-gc lock doesn't cover the
+		# shared object store. git-am (in the workdir) and git-fetch/
+		# checkout (in this primary) each independently trigger "git
+		# maintenance run --auto --detach" on current git; gc.auto does
+		# NOT gate that call, only maintenance.auto does. Without both
+		# set, the primary and its workdir can each repack the same
+		# shared pack directory at once, and whichever finishes first
+		# prunes objects out from under the other's still-open pack.
+		# This is a suspected cause of the "index not opened" / "cannot
+		# be accessed" errors and orphaned tmp_pack_* files seen on
+		# diomedes with gc.auto already 0, but has not been reproduced
+		# or confirmed as the cause. Setting gc.auto too costs
+		# nothing and covers older git. Set on every checkout, not just
+		# at clone time, so existing installs self-heal.
+		if (-d "../HEAD/$target/.git")
+		{
+			system(qq{git -C "../HEAD/$target" config gc.auto 0});
+			system(qq{git -C "../HEAD/$target" config maintenance.auto 0});
+		}
 	}
 
 	my @gitlog;
@@ -1366,7 +1428,8 @@ sub get_branches
 sub list_remote_branches
 {
 	my $self = shift;
-	my $url = (exists $self->{mirror} && -d $self->{mirror})
+	my $url =
+	  (exists $self->{mirror} && -d $self->{mirror})
 	  ? $self->{mirror}
 	  : $self->{gitrepo};
 	$url = abs_path($url) if $url =~ m!^[/\\]!;
@@ -1382,6 +1445,31 @@ sub list_remote_branches
 		push @branches, $ref;
 	}
 	return @branches;
+}
+
+# List the upstream's tags without requiring a local checkout. Used by
+# run_branches.pl to tell whether a stable branch has had a release yet.
+sub list_remote_tags
+{
+	my $self = shift;
+	my $url =
+	  (exists $self->{mirror} && -d $self->{mirror})
+	  ? $self->{mirror}
+	  : $self->{gitrepo};
+	$url = abs_path($url) if $url =~ m!^[/\\]!;
+	my @lines = `git ls-remote --tags "$url"`;
+	my $status = $? >> 8;
+	die "git ls-remote --tags $url failed (status $status)" if $status;
+	my @tags;
+	foreach (@lines)
+	{
+		chomp;
+		my (undef, $ref) = split(/\s+/, $_, 2);
+		next unless defined $ref && $ref =~ s!^refs/tags/!!;
+		$ref =~ s/\^\{\}$//;
+		push @tags, $ref;
+	}
+	return @tags;
 }
 
 # private Class level routine for getting changed file data

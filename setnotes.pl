@@ -11,7 +11,7 @@ See accompanying License file for license details
 use strict;
 use warnings;
 
-our ($VERSION); $VERSION = 'REL_20';
+our ($VERSION); $VERSION = 'REL_22';
 
 use LWP;
 use HTTP::Request::Common;
@@ -60,6 +60,11 @@ usage("must specify notes")
 #
 
 our ($branch) = 'HEAD';    # needed for config file, irrelevant for this purpose
+
+# work around fact that modern perl doesn't put .
+# in the search path any more
+$buildconf = "./$buildconf" if (-f $buildconf && $buildconf !~ m!/!);
+
 require $buildconf;
 
 my ($target, $animal, $secret) = @PGBuild::conf{qw(target animal secret)};
@@ -84,7 +89,7 @@ while (my ($envkey, $envval) = each %{ $PGBuild::conf{build_env} })
 }
 
 my $ua = LWP::UserAgent->new;
-$ua->agent("Postgres Build Farm Reporter");
+$ua->agent("Postgres Build Farm Reporter/$VERSION");
 if (my $proxy = $ENV{BF_PROXY})
 {
 	my $targetURI = URI->new($target);

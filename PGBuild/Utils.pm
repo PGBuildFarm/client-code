@@ -23,19 +23,20 @@ use File::Path 'mkpath';
 use File::Copy;
 use File::Temp qw(tempfile);
 use File::Spec;
+use POSIX ();
 
-our ($VERSION); $VERSION = 'REL_20';
+our ($VERSION); $VERSION = 'REL_22';
 
 ## no critic (ProhibitAutomaticExportation)
 use Exporter qw(import);
 our (@EXPORT, @EXPORT_OK, %EXPORT_TAGS);
 @EXPORT = qw(run_log time_str process_module_hooks register_module_hooks
-  get_stack_trace cleanlogs writelog
+  get_stack_trace cleanlogs writelog written_log_file
   set_last find_last step_wanted send_result
   file_lines file_contents check_make_log_warnings
   find_in_path $log_file_marker set_last_stage get_last_stage
   check_install_is_complete spawn save_install copydir
-  rmtree
+  rmtree normalize_locales locale_is_utf8 osname
 );
 %EXPORT_TAGS = qw();
 @EXPORT_OK = qw($st_prefix $logdirname $branch_root $steps_completed
@@ -43,6 +44,10 @@ our (@EXPORT, @EXPORT_OK, %EXPORT_TAGS);
 );
 
 my %module_hooks;
+
+# the file name and lines of the log last written by writelog()
+my ($last_log_file, $last_log_lines);
+
 our (
 	$core_file_glob, $st_prefix, $logdirname, $branch_root,
 	$steps_completed, %skip_steps, %only_steps, $tmpdir,
@@ -51,11 +56,28 @@ our (
 
 my $saved;    # have we already saved the binaries
 
+# cached result of osname()
+my $osname;
+
 BEGIN
 {
 	$log_file_marker = "==~_~===-=-===~_~==";
 	$ts_prefix = "";
 	$devnull = File::Spec->devnull;
+}
+
+# The OS name to use for platform checks, in place of $^O/$Config{osname}.
+# MSYS2's perl used to report "msys", but recent releases report "cygwin",
+# just like a real Cygwin perl. Map that back to "msys", telling the two
+# apart by the kernel name, which only Cygwin reports as CYGWIN_NT-*.
+# MSYS2 reports MSYS_NT-*, MINGW64_NT-* and so on.
+sub osname
+{
+	return $osname if defined $osname;
+	$osname = $Config{osname};
+	$osname = 'msys'
+	  if $osname eq 'cygwin' && (POSIX::uname())[0] !~ /^CYGWIN/;
+	return $osname;
 }
 
 # wrap the main program's send_res routine (formerly send_result)
@@ -68,10 +90,16 @@ sub send_result
 # something like IPC::RUN but without requiring it, as some installations
 # lack it.
 
+# $filedir is optional. Omitted, the location is inferred from the
+# buildfarm run's globals, which is what every in-tree caller wants.
+# Passing it explicitly lets code that runs outside a buildfarm run --
+# check_patch_stack.pl, via PGBuild::PatchSeries -- use run_log at all:
+# $branch_root, $st_prefix and $logdirname are set by run_build.pl and
+# are undef otherwise, so the inferred path would collapse to "/".
 sub run_log
 {
 	my $command = shift;
-	my $filedir = "$branch_root/$st_prefix$logdirname";
+	my $filedir = shift || "$branch_root/$st_prefix$logdirname";
 	mkpath($filedir);
 	my $file = "$filedir/lastcommand.log";
 	my $stfile = "$filedir/laststatus";
@@ -282,7 +310,16 @@ sub writelog
 	open($handle, '>', "$lrname/$fname") || die "opening $lrname/$fname: $!";
 	print $handle @$loglines;
 	close($handle);
+	($last_log_file, $last_log_lines) = ($fname, $loglines);
 	return;
+}
+
+# if $loglines is the log last written by writelog(), return its file name
+sub written_log_file
+{
+	my $loglines = shift;
+	return unless $last_log_lines && $loglines == $last_log_lines;
+	return $last_log_file;
 }
 
 sub check_make_log_warnings
@@ -492,6 +529,7 @@ sub save_install
 sub copydir
 {
 	my ($from, $to, $logfile) = @_;
+
 	# we assume tar and lz4 are available if this file exists
 	if (-e "$from.tar.lz4" && !-d $from)
 	{
@@ -506,7 +544,7 @@ sub copydir
 	my ($cp, $rd);
 	if ($PGBuild::conf{using_msvc})
 	{
-		$cp = "robocopy /nfl /ndl /np /e /sec ";
+		$cp = "robocopy /nfl /ndl /np /e ";
 		$rd = qq{/LOG+:"$logfile" >nul};
 	}
 	else
@@ -529,16 +567,130 @@ sub rmtree
 	return unless -d $dir;
 
 	# some Windows perls choke when calling rmtree if there are junctions
-	# so we provide our own.
+	# (e.g. pg_tblspc entries) so we provide our own.
 	if ($PGBuild::conf{using_msvc})
 	{
-		system(qq{rmdir /q /s "$dir"});
+		# Explicitly invoke through cmd.exe rather than a bare "rmdir /q
+		# /s $dir": cmd.exe's internal commands always take precedence
+		# over any same-named external executable, so this is immune to
+		# whatever else is on PATH (Windows itself never ships rmdir as a
+		# standalone executable, only as a cmd.exe builtin - a bare
+		# "rmdir ..." would let Perl's system() find and invoke a real
+		# rmdir.exe/.com/.bat/.cmd from Git for Windows/a coreutils
+		# package/MSYS2/etc directly instead, which doesn't understand /q
+		# /s and can't remove a non-empty directory at all).
+		#
+		# This also avoids depending on any third-party rm/rmdir's own
+		# junction handling being correct: cmd's own rmdir is what
+		# reliably removes a junction (e.g. a test's pg_tblspc entry)
+		# without recursing into its target and hitting permission errors
+		# there, which was tried as a fallback here previously (rm -rf,
+		# when a POSIX rmdir was detected on PATH) and did fail that way
+		# on at least one real buildfarm run.
+		system(qq{cmd /c "rmdir /q /s \"$dir\""});
 	}
 	else
 	{
 		File::Path::rmtree($dir);
 	}
 	return;
+}
+
+# Turn the "locales" config setting into a list of records, one per
+# cluster to be built. An entry is either a bare string, which is the
+# historical form and names a locale with no encoding specified, or a
+# hashref with a "locale" and an optional "encoding".
+#
+# The record's locale is what initdb is given; its encoding is what
+# initdb is given for --encoding, or undef to let initdb derive one from
+# the locale, which is what the client has always done. Its label
+# identifies the cluster everywhere else -- the data directory, the log
+# file names, the stage names reported to the server -- so whitespace
+# becomes dashes, as it did when the raw locale served that purpose.
+sub normalize_locales
+{
+	my $raw = shift;
+	my (@out, %seen);
+	my $idx = 0;
+
+	foreach my $entry (@{ $raw || [] })
+	{
+		my ($locale, $encoding);
+		my $this_idx = $idx++;
+
+		if (ref $entry eq 'HASH')
+		{
+			foreach my $k (sort keys %$entry)
+			{
+				croak "locales: unknown key '$k'"
+				  unless $k eq 'locale' || $k eq 'encoding';
+			}
+			$locale = $entry->{locale};
+			$encoding = $entry->{encoding};
+		}
+		elsif (ref $entry)
+		{
+			croak "locales: entry $this_idx is neither a string nor a hash";
+		}
+		else
+		{
+			$locale = $entry;
+		}
+
+		croak "locales: entry $this_idx has no locale"
+		  unless defined $locale && $locale ne '';
+
+		# The encoding ends up in a directory name and on the initdb
+		# command line, so keep it to what an encoding name can be.
+		# initdb accepts dashes and underscores in encoding names (see
+		# clean_encoding_name() in src/common/encnames.c), so allow '-'
+		# here too rather than just alphanumerics and underscore.
+		croak "locales: bad encoding '$encoding'"
+		  if defined $encoding && $encoding !~ /^[A-Za-z0-9_-]+$/;
+
+		my $label = defined $encoding ? "$locale-$encoding" : $locale;
+		$label =~ s/\s/-/g;
+
+		croak "locales: duplicate label '$label'" if $seen{$label}++;
+
+		push(@out,
+			{ locale => $locale, encoding => $encoding, label => $label });
+	}
+
+	# The plain C cluster is where the run-once steps happen, so it has
+	# to be present whatever the config says.
+	unshift(@out, { locale => 'C', encoding => undef, label => 'C' })
+	  unless $seen{'C'};
+
+	return @out;
+}
+
+# Is the cluster with this label UTF8?
+#
+# When the config named an encoding we know the answer. When it did not,
+# initdb derived one from the locale and the best available answer is
+# what the locale's name says -- which is the test this replaced, kept
+# here so the guess is made in one place rather than in each caller.
+sub locale_is_utf8
+{
+	my $label = shift;
+
+	foreach my $rec (@{ $PGBuild::conf{locales} || [] })
+	{
+		next unless $rec->{label} eq $label;
+		if (defined $rec->{encoding})
+		{
+			# Compare canonically: initdb (via clean_encoding_name())
+			# folds case and ignores '-' and '_' in encoding names, so
+			# do the same here rather than requiring the owner's exact
+			# spelling to be "UTF8".
+			my $canon = uc $rec->{encoding};
+			$canon =~ s/[-_]//g;
+			return ($canon eq 'UTF8' ? 1 : 0);
+		}
+		return ($rec->{locale} =~ /utf8$/i ? 1 : 0);
+	}
+	return 0;
 }
 
 1;
