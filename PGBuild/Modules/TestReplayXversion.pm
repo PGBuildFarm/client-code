@@ -165,6 +165,8 @@ sub installcheck
 	{
 		$testlog->add_log($lf) if -s $lf;
 	}
+	my $diffs = "$tmpdir/replay-regress/regression.diffs";
+	$testlog->add_log($diffs) if $status && -s $diffs;
 	push(@testout, $testlog->log_string);
 	writelog("replay-xversion-$dot0_tag-$this_branch", \@testout);
 	print "======== replay xversion test log ===========\n", @testout
@@ -318,6 +320,7 @@ sub test_replay
 	# clean up leftovers
 	rmtree($primary_data) if -d $primary_data;
 	rmtree($standby_data) if -d $standby_data;
+	rmtree("$tmpdir/replay-regress") if -d "$tmpdir/replay-regress";
 
 	# remove stale log files from previous runs
 	unlink(glob("$replay_loc/initdb.log $replay_loc/primary*.log "
@@ -371,48 +374,23 @@ sub test_replay
 	# XLOG_MULTIXACT_ZERO_OFF_PAGE records, entering the code path that
 	# calls SimpleLruWriteAll while already holding the SLRU lock.
 
-	my $psql = qq{"$dot0_inst/bin/psql" -h "$tdir" -p $primary_port -U buildfarm};
-
-	# run .0 regression tests for diverse WAL coverage
-	my $regress = "$dot0_inst/regress";
-	my $driver = $self->{using_meson}
-	  ? installed_pg_regress($dot0_inst) : "$regress/pg_regress";
-	if (defined $driver && -x $driver)
-	{
-		run_with_timeout(
-			180,
-			qq{"$driver" }
-			  . qq{--inputdir="$regress" --bindir="$dot0_inst/bin" }
-			  . qq{--host="$tdir" --port=$primary_port --user=buildfarm }
-			  . qq{--dbname=regression --max-concurrent-tests=4 }
-			  . qq{--schedule="$regress/parallel_schedule"},
-			"$replay_loc/regress.log");
-	}
-
-	# basic DML workload for additional WAL coverage
-	my $workload_sql = <<'END_SQL';
-CREATE TABLE replay_dml(id serial PRIMARY KEY, data text);
-INSERT INTO replay_dml SELECT g, repeat('x', 100) FROM generate_series(1,5000) g;
-UPDATE replay_dml SET data = 'updated' WHERE id % 3 = 0;
-DELETE FROM replay_dml WHERE id % 7 = 0;
-CREATE INDEX ON replay_dml(data);
-VACUUM replay_dml;
-END_SQL
-
-	write_and_run_sql($psql, "$tmpdir/workload.sql", $workload_sql,
-		"$replay_loc/workload.log");
+	my $psql = qq{"$dot0_inst/bin/psql" -X -v ON_ERROR_STOP=1 -h "$tdir" -p $primary_port -U buildfarm};
 
 	# create the table and generate 2500 multixacts (past the first page
 	# boundary at 2048); the ZERO_OFF_PAGE records for pages 0 and 1 are
 	# now in the WAL, but will be BEFORE the backup checkpoint
 	my $mx_pre = gen_multixact_sql(2500);
-	write_and_run_sql($psql, "$tmpdir/mx_pre.sql", $mx_pre,
-		"$replay_loc/mx-pre.log");
+	unless (write_and_run_sql($psql, "$tmpdir/mx_pre.sql", $mx_pre,
+		"$replay_loc/mx-pre.log"))
+	{
+		stop_and_clean($dot0_inst, $primary_data);
+		return (1, "pre-backup multixact workload failed\n");
+	}
 
 	# take base backup - its checkpoint captures nextMulti on page 1
 	system(
 		qq{"$dot0_inst/bin/pg_basebackup" -h "$tdir" -p $primary_port }
-		  . qq{-U buildfarm -D "$standby_data" --write-recovery-conf }
+		  . qq{-U buildfarm -D "$standby_data" --checkpoint=fast --write-recovery-conf }
 		  . qq{>"$replay_loc/basebackup.log" 2>&1});
 	if ($?)
 	{
@@ -423,15 +401,36 @@ END_SQL
 	# generate 2500 more multixacts AFTER the backup - these cross the
 	# page 1->2 boundary at multi ~4096 and will be replayed by the standby
 	my $mx_post = gen_multixact_sql(2500);
-	write_and_run_sql($psql, "$tmpdir/mx_post.sql", $mx_post,
-		"$replay_loc/mx-post.log");
+	unless (write_and_run_sql($psql, "$tmpdir/mx_post.sql", $mx_post,
+		"$replay_loc/mx-post.log"))
+	{
+		stop_and_clean($dot0_inst, $primary_data);
+		return (1, "post-backup multixact workload failed\n");
+	}
+
+	# Only WAL generated after the base backup is replayed. Use cases
+	# independent of test_setup and of tablespaces on the animal's host.
+	my $driver = installed_pg_regress($dot0_inst);
+	unless (defined $driver && -x $driver && run_with_timeout(
+			180,
+			qq{"$driver" --inputdir="$dot0_inst/regress" --outputdir="$tmpdir/replay-regress" }
+			  . qq{--bindir="$dot0_inst/bin" --host="$tdir" --port=$primary_port --user=buildfarm }
+			  . qq{--dbname=regression delete insert_conflict gist},
+			"$replay_loc/regress.log"))
+	{
+		stop_and_clean($dot0_inst, $primary_data);
+		return (1, "regression workload failed (see regress.log)\n");
+	}
 
 	# flush WAL and record the LSN the standby must reach
-	system(qq{$psql -c "SELECT pg_switch_wal()" postgres >$devnull 2>&1});
 	my $primary_lsn =
 	  `$psql -A -t -c "SELECT pg_current_wal_flush_lsn()" postgres 2>/dev/null`;
 	chomp $primary_lsn;
-	$primary_lsn =~ s/\s+//g;
+	if ($? || $primary_lsn !~ m!\A[0-9A-F]+/[0-9A-F]+\z!)
+	{
+		stop_and_clean($dot0_inst, $primary_data);
+		return (1, "could not read primary flush LSN\n");
+	}
 
 	# --- switch to STABLE environment for the standby ---
 	$ENV{LD_LIBRARY_PATH}   = "$stable_inst/lib";
@@ -448,7 +447,6 @@ END_SQL
 	};
 	print $pgconf "\n# TestReplayXversion standby overrides\n";
 	print $pgconf "port = $standby_port\n";
-	print $pgconf "allow_in_place_tablespaces = on\n";
 	close($pgconf);
 
 	# start STABLE standby
@@ -509,10 +507,9 @@ sub write_and_run_sql
 {
 	my ($psql, $file, $sql, $logfile) = @_;
 	open(my $fh, '>', $file) || return;
-	print $fh $sql;
-	close($fh);
-	system(qq{$psql -f "$file" postgres >"$logfile" 2>&1});
-	return;
+	print $fh $sql or return;
+	close($fh) or return;
+	return system(qq{$psql -f "$file" postgres >"$logfile" 2>&1}) == 0;
 }
 
 sub stop_and_clean
@@ -550,7 +547,9 @@ sub run_with_timeout
 	my $deadline = time() + $seconds;
 	while (time() < $deadline)
 	{
-		return if waitpid($pid, WNOHANG) > 0;
+		my $done = waitpid($pid, WNOHANG);
+		return $? == 0 if $done == $pid;
+		return if $done < 0;
 		sleep(1);
 	}
 	kill('TERM', -$pid);
