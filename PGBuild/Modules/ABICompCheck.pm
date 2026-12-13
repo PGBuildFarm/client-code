@@ -56,8 +56,10 @@ reference exists in its working directory (C<buildroot/abicheck.$animal_name>).
 
 =item 5.
 
-If the baseline reference's build is missing or has changed, the module performs
-a fresh build:
+If the baseline reference's build is missing or has changed, or the version
+of C<abidw> differs from the one used to generate the baseline's ABI dump
+(older dumps may be in a format newer versions of C<abidiff> cannot read),
+the module performs a fresh build:
 
 =over
 
@@ -418,6 +420,23 @@ sub installcheck
 		chomp $previous_baseline if $previous_baseline;
 	}
 
+	# Get the abidw version used to generate the baseline's ABI XML files, if
+	# recorded. Different libabigail versions can produce incompatible XML
+	# formats, so the baseline must be regenerated when it changes.
+	my $abidw_version_file = "$abi_compare_loc/abidw_version";
+	my $previous_abidw_version = '';
+	if (-e $abidw_version_file)
+	{
+		open my $fh, '<', $abidw_version_file
+		  or die "Cannot open $abidw_version_file: $!";
+		$previous_abidw_version = <$fh>;
+		close $fh;
+		chomp $previous_abidw_version if $previous_abidw_version;
+	}
+	my $abidw_version = `abidw --version 2>&1`;
+	die "abidw --version failed: $?" if $?;
+	chomp $abidw_version;
+
 	# Initialise output log with basic information.
 	my $latest_commit_sha = run_log(qq{git -C $srcdir rev-parse HEAD});
 	die "git rev-parse HEAD failed: $?" if $?;
@@ -438,6 +457,13 @@ sub installcheck
 	{
 		push(@saveout,
 			"baseline updated from $previous_baseline to $comparison_ref\n");
+		$rebuild_baseline = 1;
+	}
+	elsif ($previous_abidw_version ne $abidw_version)
+	{
+		push(@saveout,
+			"abidw version changed from '$previous_abidw_version' to '$abidw_version', rebuilding baseline\n"
+		);
 		$rebuild_baseline = 1;
 	}
 
@@ -493,6 +519,11 @@ sub installcheck
 		  or die "Could not open $baseline_file: $!";
 		print $baseline_fh $comparison_ref;
 		close $baseline_fh;
+
+		open my $abidw_version_fh, '>', $abidw_version_file
+		  or die "Could not open $abidw_version_file: $!";
+		print $abidw_version_fh "$abidw_version\n";
+		close $abidw_version_fh;
 
 	}
 
