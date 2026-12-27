@@ -1032,6 +1032,20 @@ sub _setup_new_head
 	return @gitlog;
 }
 
+# The name of the local branch that tracks $branch in its checkout.
+# HEAD's is always bf_HEAD; any other branch gets the bf_ prefix unless
+# branches_to_build is a regex (see new()). Every place that creates,
+# looks for or reads the local branch must agree, or an existing HEAD
+# checkout on a regex-configured animal is reported missing on every run
+# after the one that cloned it.
+sub _local_branch
+{
+	my $self = shift;
+	my $branch = shift;
+	return 'bf_HEAD' if $branch eq 'HEAD';
+	return "$self->{bf_prefix}$branch";
+}
+
 sub _setup_new_workdir
 {
 	my $self = shift;
@@ -1070,7 +1084,7 @@ sub _setup_new_workdir
 	# doesn't yet know about
 	my @fetchlog = run_log('git fetch --prune');
 
-	my $local = "$self->{bf_prefix}$branch";
+	my $local = $self->_local_branch($branch);
 	my @branches = `git branch --no-color`;
 	chomp @branches;
 	my @colog;
@@ -1144,10 +1158,7 @@ sub _setup_new_basedir
 			chomp $rbranch;
 		}
 
-		my $local =
-		  ($branch eq 'HEAD')
-		  ? 'bf_HEAD'
-		  : "$self->{bf_prefix}$branch";
+		my $local = $self->_local_branch($branch);
 		my @colog = run_log("git checkout -b $local --track origin/$rbranch");
 		push(@gitlog, @colog);
 		chdir "..";
@@ -1171,7 +1182,7 @@ sub _update_target
 	}
 
 	chdir $target;
-	my $local = "$self->{bf_prefix}$branch";
+	my $local = $self->_local_branch($branch);
 	my @branches = `git branch --no-color 2>&1`;    # too trivial for run_log
 	unless (grep { /^\* \Q$local\E$/ } @branches)
 	{
@@ -1350,7 +1361,7 @@ sub checkout
 	# loudly.
 
 	chdir "$target";
-	my $local = "$self->{bf_prefix}$branch";
+	my $local = $self->_local_branch($branch);
 	my @gitstat = `git status --porcelain`;    # too trivial for run_log
 	my $headref = `git show-ref --heads -- $local 2>&1`;    # ditto
 	$self->{headref} = (split(/\s+/, $headref))[0];
