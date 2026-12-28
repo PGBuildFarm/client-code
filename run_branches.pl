@@ -192,6 +192,14 @@ elsif ((ref $branches_to_build) =~ /Regexp/i)
 		my @cbranches = $scm->list_remote_branches();
 		@branches = grep { $_ =~ /$branches_to_build/ } @cbranches;
 	}
+	if ($verbose && !@branches)
+	{
+		# a common cause is scmrepo not being set to the intended repo, so
+		# say where we looked, but don't expose any credentials in the URL.
+		(my $repo = $scm->{gitrepo}) =~ s!^(\w+://)[^/]*@!$1!;
+		print "@{[scalar(localtime())]}: $animal: no branches in $repo ",
+		  "match branches_to_build pattern $branches_to_build\n";
+	}
 	$ENV{BF_CONF_BRANCHES} = join(',', "(found by regexp)", @branches);
 }
 elsif ($branches_to_build eq 'UNRELEASED'
