@@ -415,6 +415,13 @@ sub print_diag
 # Try git apply --check at the requested strip level. If the series
 # line gave no explicit level and -p1 fails, also try -p0, since plain
 # quilt diffs are sometimes generated without a/ b/ prefixes.
+#
+# --whitespace=error matches apply_series, so a patch that it would
+# reject is not reported clean here. A patches repository's own driver
+# might be more lenient.
+# If every level fails, report the error from the requested level: a
+# -p0 retry of a perfectly ordinary -p1 patch fails with "No such file"
+# and would hide the real complaint, such as a whitespace error.
 sub check_apply
 {
 	my ($tree, $file, $strip) = @_;
@@ -422,14 +429,15 @@ sub check_apply
 	my @levels = ($strip);
 	push(@levels, 0) if $strip == 1;    # only auto-fallback for the default
 
-	my $last_err = '';
+	my $first_err;
 	foreach my $lvl (@levels)
 	{
-		my $err = `git -C "$tree" apply --check -p$lvl -- "$file" 2>&1`;
+		my $err =
+		  `git -C "$tree" apply --check --whitespace=error -p$lvl -- "$file" 2>&1`;
 		return (1, $lvl, '') if ($? >> 8) == 0;
-		$last_err = $err;
+		$first_err //= $err;
 	}
-	return (0, $strip, $last_err);
+	return (0, $strip, $first_err);
 }
 
 # Report a setup/usage error and exit 2, per the documented contract.

@@ -273,7 +273,7 @@ sub materialize_series
 # it on the failure path, leaving a repository git reported as
 # mid-rebase which could be neither continued nor aborted.
 #
-# Patches are applied with "git apply --index -C3":
+# Patches are applied with "git apply --index -C3 --whitespace=error":
 #
 #   --index  so a file added by a patch is staged, and "reset --hard"
 #            therefore removes it. Without it the file is untracked and
@@ -284,6 +284,13 @@ sub materialize_series
 #            (-C1), and on the security stack that misapplied patches
 #            rather than rejecting them. A patch that no longer
 #            applies exactly wants a version made for the branch.
+#   --whitespace=error
+#            so a patch adding whitespace errors (trailing whitespace,
+#            a new blank line at EOF) fails rather than applying with a
+#            warning and exit status 0, which left the farm green with
+#            the warning buried in the checkout log. This only covers
+#            patches applied here. If the patches repository has its
+#            own driver, it's up to the driver to be equally strict.
 #
 # No commits are created and HEAD never moves, so no rebase state is
 # written under $GIT_DIR and the corruption above cannot recur.
@@ -322,7 +329,9 @@ sub apply_series
 		my $strip = defined $e->{strip} ? "-p$e->{strip} " : '';
 
 		my @out =
-		  run_log(qq{git -C "$srcdir" apply --index -C3 $strip-- "$file"},
+		  run_log(
+			qq{git -C "$srcdir" apply --index -C3 --whitespace=error }
+			  . qq{$strip-- "$file"},
 			$logdir);
 		my $status = $? >> 8;
 		my $text = join('', @out);
