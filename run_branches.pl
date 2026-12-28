@@ -613,11 +613,13 @@ sub apply_filters
 	elsif (exists $throttle{'!RECENT'})
 	{
 
-		# sort branches, make sure we get numeric major version sorting right
-		my @stable = grep { $_ ne 'HEAD' } @thrbranches;
-		s/^REL(\d)_/0$1/ foreach (@stable);
+		# Sort branches, make sure we get numeric major version sorting right.
+		# Use the unfiltered list, so that the most recent branch is still
+		# recognized as such when it's up to date.
+		my @stable = grep { $_ ne 'HEAD' } @filt_branches;
+		s/^REL(\d)_/REL_0$1_/ foreach (@stable);
 		@stable = sort @stable;
-		s/^REL0/REL/ foreach (@stable);
+		s/^REL_0/REL/ foreach (@stable);
 		pop @stable;    # remove latest
 		@candidates = @stable;
 		$replacement = $throttle{'!RECENT'};
@@ -641,15 +643,26 @@ sub apply_filters
 		}
 		my $minh = $this_throttle->{min_hours_since};
 		my $ts = find_last_status($branch);
-		next
-		  if ( $ts
-			&& (defined $minh)
-			&& ($minh && $minh < ((time - $ts) / 3600.0)));
+
+		# skip the branch if it last ran less than min_hours_since hours ago
+		if ($ts && $minh && time < $ts + ($minh * 3600))
+		{
+			print "@{[scalar(localtime())]}: $animal:$branch is throttled ",
+			  "(min_hours_since = $minh).\n"
+			  if ($verbose && !$check_for_work);
+			next;
+		}
 		if (exists $this_throttle->{allowed_hours})
 		{
 			my @allowed_hours = split(/,/, $this_throttle->{allowed_hours});
 			my $hour = (localtime(time))[2];
-			next unless grep { $_ == $hour } @allowed_hours;
+			unless (grep { $_ == $hour } @allowed_hours)
+			{
+				print "@{[scalar(localtime())]}: $animal:$branch is throttled ",
+				  "(allowed_hours = $this_throttle->{allowed_hours}).\n"
+				  if ($verbose && !$check_for_work);
+				next;
+			}
 		}
 		push(@result, $branch);
 	}
