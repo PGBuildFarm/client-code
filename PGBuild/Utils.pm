@@ -41,7 +41,18 @@ our (@EXPORT, @EXPORT_OK, %EXPORT_TAGS);
 %EXPORT_TAGS = qw();
 @EXPORT_OK = qw($st_prefix $logdirname $branch_root $steps_completed
   %skip_steps %only_steps $tmpdir $devnull $send_result_routine $ts_prefix
+  baseline_meson_options
 );
+
+# Configure a private baseline installation like the animal's Meson build.
+# Keep explicitly quoted config fragments, as in run_build.pl.
+sub baseline_meson_options
+{
+	my ($opts, $installdir) = @_;
+	my @opts = map { /['"]/ ? $_ : "'$_'" } @$opts;
+	return join(' ', '-Dauto_features=disabled', @opts, '-Dlibdir=lib',
+		qq{-Dprefix="$installdir"});
+}
 
 my %module_hooks;
 

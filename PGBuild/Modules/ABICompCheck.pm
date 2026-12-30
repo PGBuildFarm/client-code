@@ -187,7 +187,7 @@ package PGBuild::Modules::ABICompCheck;
 use PGBuild::Log;
 use PGBuild::Options;
 use PGBuild::SCM;
-use PGBuild::Utils qw(:DEFAULT $devnull $branch_root $steps_completed);
+use PGBuild::Utils qw(:DEFAULT $devnull $branch_root $steps_completed baseline_meson_options);
 
 use strict;
 use warnings;
@@ -602,22 +602,7 @@ sub meson_setup
 	$ENV{MSYS2_ARG_CONV_EXCL} = "-Dextra";
 
 	my $meson_opts = $self->{bfconf}{meson_opts} || [];
-	my @quoted_opts;
-	foreach my $c_opt (@$meson_opts)
-	{
-		if ($c_opt =~ /['"]/)
-		{
-			push(@quoted_opts, $c_opt);
-		}
-		else
-		{
-			push(@quoted_opts, "'$c_opt'");
-		}
-	}
-
-	my $confstr = join(" ",
-		"-Dauto_features=disabled", @quoted_opts, "-Dlibdir=lib",
-		qq{-Dprefix="$installdir"});
+	my $confstr = baseline_meson_options($meson_opts, $installdir);
 
 	my $loc = dirname($installdir);
 
