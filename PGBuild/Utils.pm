@@ -37,6 +37,7 @@ our (@EXPORT, @EXPORT_OK, %EXPORT_TAGS);
   find_in_path $log_file_marker set_last_stage get_last_stage
   check_install_is_complete spawn save_install copydir
   rmtree normalize_locales locale_is_utf8 osname
+  running_command kill_descendants stop_postmasters
 );
 %EXPORT_TAGS = qw();
 @EXPORT_OK = qw($st_prefix $logdirname $branch_root $steps_completed
@@ -53,6 +54,10 @@ our (
 	$steps_completed, %skip_steps, %only_steps, $tmpdir,
 	$send_result_routine, $devnull, $log_file_marker, $ts_prefix,
 );
+
+# the command run_log() is running now, if any, when it started, and the
+# file its output is going to
+my ($current_command, $current_command_start, $current_command_file);
 
 my $saved;    # have we already saved the binaries
 
@@ -106,6 +111,9 @@ sub run_log
 	unlink $file;
 	unlink $stfile;
 
+	($current_command, $current_command_start, $current_command_file) =
+	  ($command, time, $file);
+
 	if ($Config{osname} eq 'MSWin32')
 	{
 		# can't use more robust Unix shell syntax with DOS shell
@@ -130,6 +138,7 @@ sub run_log
 		}
 	}
 	unlink $stfile;
+	undef $current_command;
 	my @loglines;
 	if (-e $file)
 	{
@@ -145,6 +154,130 @@ sub run_log
 		unlink $file;
 	}
 	return wantarray ? @loglines : "@loglines";
+}
+
+# If run_log() is running a command, return the command, its start time and
+# the name of its output file. Otherwise return an empty list. Only useful in
+# a signal handler, as run_log() doesn't return until the command is done.
+sub running_command
+{
+	return unless defined $current_command;
+	return ($current_command, $current_command_start, $current_command_file);
+}
+
+# Return the pids of all the descendants of the given processes, leaving out
+# those in the hash %$exclude and their descendants.
+sub _descendants
+{
+	my ($exclude, @parents) = @_;
+
+	# Cygwin's ps doesn't have -o, but has the pid and parent pid as the
+	# second and third columns of ps -ef.
+	my $cyg = $Config{osname} eq 'cygwin';
+	my @cmd = $cyg ? qw(ps -ef) : qw(ps -A -o pid= -o ppid=);
+	my $pspid = open(my $ps, '-|', @cmd);
+	return unless $pspid;
+	my %children;
+	while (my $line = <$ps>)
+	{
+		my ($pid, $ppid) =
+			$cyg
+		  ? $line =~ /^\s*\S+\s+(\d+)\s+(\d+)\s/
+		  : $line =~ /^\s*(\d+)\s+(\d+)\s*$/;
+		next unless $pid && $pid != $pspid && !$exclude->{$pid};
+		push(@{ $children{$ppid} }, $pid);
+	}
+	close($ps);
+
+	my (@found, %seen);
+	while (defined(my $parent = shift @parents))
+	{
+		my @new = grep { !$seen{$_}++ } @{ $children{$parent} || [] };
+		push(@found, @new);
+		push(@parents, @new);
+	}
+	return @found;
+}
+
+# Terminate all our descendants except the pids in @exclude, allowing them
+# $grace seconds to shut down cleanly before killing them outright. Postmasters
+# started by pg_ctl are daemons, and so not our descendants. TAP tests try to
+# stop theirs when they get a SIGTERM, but see stop_postmasters().
+#
+# We can't just signal the process group, as run_branches.pl might be in it.
+#
+# This reaps any child that exits, so it's only for use when we are about to
+# exit. Returns the number of processes that had to be killed outright.
+sub kill_descendants
+{
+	my ($grace, @exclude) = @_;
+	return 0 if $Config{osname} eq 'MSWin32';
+
+	my %exclude = map { $_ => 1 } @exclude;
+	my @pids = _descendants(\%exclude, $$);
+	return 0 unless @pids;
+	kill('TERM', @pids);
+
+	my $end_time = time + $grace;
+	while (1)
+	{
+		# reap our own children, or they will still seem to be alive
+		1 while waitpid(-1, POSIX::WNOHANG()) > 0;
+		@pids = grep { kill(0, $_) } @pids;
+		return 0 unless @pids;
+		last if time >= $end_time;
+		sleep(1);
+	}
+
+	# include anything the survivors have started in the meantime
+	my %survivors = map { $_ => 1 } @pids, _descendants(\%exclude, @pids);
+	kill('KILL', keys %survivors);
+	1 while waitpid(-1, POSIX::WNOHANG()) > 0;
+	return scalar(keys %survivors);
+}
+
+# Stop any postmasters with data directories under $dir that have started since
+# the time $since, and return how many there were. This is for those left behind
+# when tests are killed. In particular, "meson test" doesn't give the tests long
+# enough to stop them.
+sub stop_postmasters
+{
+	my ($dir, $since) = @_;
+	return 0 if $Config{osname} =~ /^(?:MSWin32|cygwin|msys)$/;
+	return 0 unless -d $dir;
+
+	my @pids;
+	my $wanted = sub {
+		if (/^(?:\.git|tmp_install|base|pg_wal)$/ && -d $_)
+		{
+			$File::Find::prune = 1;
+			return;
+		}
+		return unless $_ eq 'postmaster.pid';
+		my $mtime = (stat($_))[9];
+		return unless $mtime && $mtime >= $since;
+		open(my $handle, '<', $_) || return;
+		my ($pid) = (<$handle> // '') =~ /^(\d+)$/;
+		close($handle);
+		return unless $pid && $pid > 1;
+
+		# the file could be left over from a crash and the pid reused
+		my $comm = `ps -o comm= -p $pid 2>$devnull`;
+		push(@pids, $pid) if $comm =~ /postgres|postmaster/;
+	};
+	File::Find::find($wanted, $dir);
+	return 0 unless @pids;
+
+	# SIGQUIT is an immediate shutdown
+	my $count = kill('QUIT', @pids);
+	foreach (1 .. 10)
+	{
+		@pids = grep { kill(0, $_) } @pids;
+		return $count unless @pids;
+		sleep(1);
+	}
+	kill('KILL', @pids);
+	return $count;
 }
 
 sub time_str

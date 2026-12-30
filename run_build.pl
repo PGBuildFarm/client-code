@@ -1327,9 +1327,93 @@ sub interrupt_exit
 	print "Exiting on signal $signame\n";
 	if ($signame eq 'USR1')
 	{
-		send_result("timedout", 1, ["timed out after $wait_timeout secs"]);
+		# send_res() and possibly $pgsql use paths relative to this
+		chdir $branch_root;
+
+		# Get the details first, so they show the state at the timeout and
+		# not the results of our killing things.
+		my @report = timeout_report();
+
+		# Stop whatever is running. Otherwise it would carry on while we
+		# send the result and then remove the build tree from under it.
+		my $killed = kill_descendants(30, $waiter_pid || ());
+		print "killed $killed processes that ignored SIGTERM\n"
+		  if $killed && $verbose;
+		my (undef, $start) = running_command();
+		my $stopped = defined $start ? stop_postmasters($pgsql, $start) : 0;
+		print "stopped $stopped leftover postmasters\n"
+		  if $stopped && $verbose;
+		send_result("timedout", 1, \@report);
 	}
 	exit(1);
+}
+
+# Describe what was going on when the run timed out: the running command, the
+# end of its output, and the end of any test logs it has written.
+sub timeout_report
+{
+	my @report = ("timed out after $wait_timeout secs\n");
+	my ($command, $start, $outfile) = running_command();
+	return @report unless defined $command;
+
+	my $elapsed = time - $start;
+	push(@report,
+		"\ncommand running at timeout (for $elapsed secs):\n$command\n",
+		"\nThe command was then terminated, so any later errors in"
+		  . " lastcommand.log are probably due to that.\n");
+
+	my $log = PGBuild::Log->new("timedout");
+	$log->add_log_lines($outfile, file_tail($outfile, 50_000))
+	  if -s $outfile;
+
+	# test logs written to since the command started
+	my @logs;
+	my $wanted = sub {
+		if (-d $_ && /^(?:\.git|tmp_install|pgdata.*|data)$/)
+		{
+			$File::Find::prune = 1;
+			return;
+		}
+		return
+		  unless $_ eq 'regression.diffs'
+		  || basename($File::Find::dir) eq 'log';
+		my @st = stat($_);
+		push(@logs, [ $File::Find::name, $st[9] ])
+		  if @st && -f _ && $st[7] > 0 && $st[9] >= $start;
+	};
+	File::Find::find($wanted, $pgsql) if $pgsql && -d $pgsql;
+
+	# most recent first, and don't send an unreasonable amount
+	my $bytes_left = 5_000_000;
+	foreach my $file (map { $_->[0] } sort { $b->[1] <=> $a->[1] } @logs)
+	{
+		last if $bytes_left <= 0;
+		my $tail = file_tail($file, 200_000);
+		$bytes_left -= length($tail);
+		$log->add_log_lines($file, $tail);
+	}
+	push(@report, "\n", $log->log_string);
+	return @report;
+}
+
+# Return the last $max bytes or so of a file, starting at a line boundary.
+# The file might be in use, so don't fail if it has gone.
+sub file_tail
+{
+	my ($file, $max) = @_;
+	open(my $handle, '<', $file) || return "could not open: $!\n";
+	my $skipped = (-s $handle) - $max;
+	if ($skipped > 0)
+	{
+		seek($handle, $skipped, 0);
+		$skipped += length(<$handle> // '');
+	}
+	local $/ = undef;
+	my $contents = <$handle> // '';
+	close($handle);
+	$contents = "[... first $skipped bytes omitted ...]\n$contents"
+	  if $skipped > 0;
+	return $contents;
 }
 
 sub check_make
